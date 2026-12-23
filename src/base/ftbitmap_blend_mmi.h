@@ -18,118 +18,174 @@
 #error "FT_CONFIG_OPTION_MMI_BLEND requires R5900/GCC MMI support"
 #endif
 
-/*
- * Four pixels per quadword.  The 4 KiB table must be 16-byte aligned.
- * dst * inverse comes from PMULTH + PMFHL.LH (the low 16 bits of a
- * product of at most 65025), and the exact division by 255 is
- * ( x + 1 + ( x >> 8 ) ) >> 8 on halfwords.
+/* Per-call constants, as halfwords: alpha x8, (blue, red) x4 and
+ * (green, 255) x4.
  */
-
-/* Per coverage value: four copies of the inverse opacity, then the four */
-/* premultiplied source channels (B, G, R, A), all as halfwords.          */
-typedef struct  FT_MMI_Blend_Table_
+typedef struct  FT_MMI_Blend_Color_
 {
-  FT_UInt16  e[256][8];
+  FT_UInt32  w[12];
 
-} FT_MMI_Blend_Table;
-typedef FT_UInt32 __attribute__((may_alias)) ft_u32_alias;
-static const FT_UInt16 ft_mmi_blend_one[8] __attribute__((aligned(16))) = {1,1,1,1,1,1,1,1};
+} __attribute__(( aligned( 16 ) )) FT_MMI_Blend_Color;
+
+extern void  ft_mmi_blend_row_0( FT_Byte*  dst, const FT_Byte*  cov,
+                                 FT_UInt  n, const void*  color );
+extern void  ft_mmi_blend_row_1( FT_Byte*  dst, const FT_Byte*  cov,
+                                 FT_UInt  n, const void*  color );
+
+__asm__ (
+  ".set push\n"
+  ".set noreorder\n"
+  ".set noat\n"
+  "  .pushsection .text\n"
+  /* ---------------------------------------------------------- BGRA blend */
+  /* x = floor( x / 255 ), exact for 0 <= x <= 65025, eight halfwords */
+  ".macro FT_MMI_DIV255 x, t\n"
+  "    psrlh   \\t, \\x, 8\n"
+  "    paddh   \\x, \\x, $15\n"
+  "    paddh   \\x, \\x, \\t\n"
+  "    psrlh   \\x, \\x, 8\n"
+  ".endm\n"
+  /* same, quotient left in the high byte of each halfword */
+  ".macro FT_MMI_DIV255H x, t\n"
+  "    psrlh   \\t, \\x, 8\n"
+  "    paddh   \\x, \\x, $15\n"
+  "    paddh   \\x, \\x, \\t\n"
+  "    pand    \\x, \\x, $10\n"
+  ".endm\n"
+
+  /* void ft_mmi_blend_row_<opaque>( FT_Byte* dst, const FT_Byte* cov,
+   *                              FT_UInt n, const void* ctx )
+   * dst is 4-byte aligned, n > 0.  ctx: alpha x8, (B,R) x4, (G,255) x4, all
+   * halfwords.  Coverage outside the row is treated as 0, which is an exact
+   * identity on dst, so there are no scalar edge loops.  No table. */
+  ".macro FT_MMI_BLEND_ROW opaque\n"
+  "    .p2align 4\n"
+  "    .ent    ft_mmi_blend_row_\\opaque\n"
+  "ft_mmi_blend_row_\\opaque:\n"
+  "    andi    $8, $4, 15\n"
+  "    addu    $6, $5, $6\n"                  /* end of coverage */
+  "    lq      $3, 0($7)\n"
+  "    subu    $4, $4, $8\n"
+  "    lq      $12, 16($7)\n"
+  "    srl     $8, $8, 2\n"
+  "    lq      $13, 32($7)\n"
+  "    pnor    $14, $0, $0\n"
+  "    psrlh   $15, $14, 15\n"                /* 0001 */
+  "    por     $11, $5, $0\n"
+  "    psllh   $10, $14, 8\n"                 /* ff00 */
+  "    subu    $5, $5, $8\n"
+  "    psrlh   $14, $14, 8\n"                 /* 00ff */
+  "    bnez    $8, 5f\n"                      /* first quad starts before the row */
+  "     addiu  $7, $6, -4\n"
+  "    sltu    $1, $7, $5\n"
+  "    bnez    $1, 4f\n"
+  "     nop\n"
+  "    .p2align 4\n"
+  "1:\n"
+  "    lwr     $2, 0($5)\n"
+  "    lwl     $2, 3($5)\n"
+  "2:\n"
+  "    beqz    $2, 3f\n"                      /* uncovered: nothing to do */
+  "     addiu  $5, $5, 4\n"
+  "    pextlb  $2, $0, $2\n"
+  "    lq      $25, 0($4)\n"
+  "    pextlh  $2, $2, $2\n"
+  "  .if \\opaque == 0\n"
+  "    pmulth  $0, $2, $3\n"
+  "    pand    $8, $25, $14\n"
+  "    psrlh   $25, $25, 8\n"
+  "    pmfhl.lh $2\n"
+  "    FT_MMI_DIV255  $2, $9\n"
+  "    pmulth  $0, $2, $12\n"
+  "    pxor    $9, $2, $14\n"                 /* 255 - fa */
+  "  .else\n"
+  "    pmulth  $0, $2, $12\n"
+  "    pand    $8, $25, $14\n"
+  "    psrlh   $25, $25, 8\n"
+  "    pxor    $9, $2, $14\n"
+  "  .endif\n"
+  "    pmfhl.lh $24\n"
+  "    pmulth  $0, $2, $13\n"
+  "    FT_MMI_DIV255  $24, $2\n"
+  "    pmfhl.lh $1\n"
+  "    pmulth  $0, $8, $9\n"
+  "    FT_MMI_DIV255H $1, $2\n"
+  "    pmfhl.lh $8\n"
+  "    pmulth  $0, $25, $9\n"
+  "    FT_MMI_DIV255  $8, $2\n"
+  "    pmfhl.lh $25\n"
+  "    por     $24, $24, $1\n"
+  "    FT_MMI_DIV255H $25, $2\n"
+  "    paddb   $24, $24, $8\n"
+  "    paddb   $24, $24, $25\n"
+  "    sq      $24, 0($4)\n"
+  "3:\n"
+  "    sltu    $1, $7, $5\n"
+  "    beqz    $1, 1b\n"
+  "     addiu  $4, $4, 16\n"
+  "4:\n"
+  /* fewer than four pixels left */
+  "    sltu    $1, $5, $6\n"
+  "    beqz    $1, 9f\n"
+  "5:\n"
+  "     addiu  $8, $0, 3\n"
+  "    por     $2, $0, $0\n"
+  "6:\n"                                      /* gather in-range coverage bytes */
+  "    addu    $9, $5, $8\n"
+  "    sltu    $1, $9, $6\n"
+  "    beqz    $1, 7f\n"
+  "     sll    $2, $2, 8\n"
+  "    sltu    $1, $9, $11\n"
+  "    bnez    $1, 7f\n"
+  "     nop\n"
+  "    lbu     $1, 0($9)\n"
+  "    or      $2, $2, $1\n"
+  "7:\n"
+  "    bnez    $8, 6b\n"
+  "     addiu  $8, $8, -1\n"
+  "    b       2b\n"
+  "     nop\n"
+  "9:\n"
+  "    jr      $31\n"
+  "     nop\n"
+  "    .end    ft_mmi_blend_row_\\opaque\n"
+  ".endm\n"
+
+  "    FT_MMI_BLEND_ROW 0\n"
+  "    FT_MMI_BLEND_ROW 1\n"
+  "  .popsection\n"
+  ".set pop\n" );
 
 static void
-ft_bitmap_mmi_blend_prepare( FT_MMI_Blend_Table*  t,
-                     FT_Color      color )
+ft_bitmap_mmi_blend_prepare( FT_MMI_Blend_Color*  t,
+                             FT_Color             color )
 {
-  FT_UInt  aa;
+  FT_UInt  i;
 
-  for ( aa = 0; aa < 256; ++aa )
+
+  for ( i = 0; i < 4; i++ )
   {
-    FT_UInt  fa  = ft_bitmap_retro_div255( (FT_UInt)color.alpha * aa );
-    FT_UInt  inv = 255U - fa;
-
-    FT_UInt32  w0 = inv * 0x00010001U;
-    FT_UInt32  fb = ft_bitmap_retro_div255( (FT_UInt)color.blue  * fa );
-    FT_UInt32  fg = ft_bitmap_retro_div255( (FT_UInt)color.green * fa );
-    FT_UInt32  fr = ft_bitmap_retro_div255( (FT_UInt)color.red   * fa );
-    ft_u32_alias*  w  = (ft_u32_alias*)t->e[aa];
-
-    w[0] = w0;
-    w[1] = w0;
-    w[2] = fb | ( fg << 16 );
-    w[3] = fr | ( fa << 16 );
+    t->w[i]     = color.alpha * 0x10001U;
+    t->w[4 + i] = color.blue | ( (FT_UInt32)color.red << 16 );
+    t->w[8 + i] = color.green | ( 255U << 16 );
   }
 }
 
+
+/* `dst' must be 4-byte aligned. */
 static void
-ft_bitmap_mmi_blend_row( FT_Byte*              dst,
-                   const FT_Byte*        coverage,
-                   FT_UInt               width,
-                   const FT_MMI_Blend_Table*    t )
+ft_bitmap_mmi_blend_row( FT_Byte*                   dst,
+                         const FT_Byte*             coverage,
+                         FT_UInt                    width,
+                         const FT_MMI_Blend_Color*  t )
 {
-  while ( width && ( (FT_ULong)dst & 15UL ) )
-  {
-    const FT_UInt16*  e = t->e[*coverage++];
-    FT_UInt           c;
+  if ( !width )
+    return;
 
-    for ( c = 0; c < 4; c++ )
-      dst[c] = (FT_Byte)( ft_bitmap_retro_div255( dst[c] * e[0] ) + e[4 + c] );
-    dst += 4;
-    width--;
-  }
-  for ( ; width >= 4; width -= 4, coverage += 4, dst += 16 )
-  {
-    const FT_Byte*  e0 = (const FT_Byte*)t->e[coverage[0]];
-    const FT_Byte*  e1 = (const FT_Byte*)t->e[coverage[1]];
-    const FT_Byte*  e2 = (const FT_Byte*)t->e[coverage[2]];
-    const FT_Byte*  e3 = (const FT_Byte*)t->e[coverage[3]];
-    FT_ULong        d, a0, a1, a2, a3, i01, f01, i23, f23, dl, dh, p0, p1, q, c1;
-
-
-    __asm__ volatile (
-      "lq %[d], 0(%[dst])\n\t"
-      "lq %[a0], 0(%[e0])\n\t"
-      "lq %[a1], 0(%[e1])\n\t"
-      "lq %[a2], 0(%[e2])\n\t"
-      "lq %[a3], 0(%[e3])\n\t"
-      "lq %[c1], 0(%[one])\n\t"
-      "pextlb %[dl], $zero, %[d]\n\t"
-      "pextub %[dh], $zero, %[d]\n\t"
-      "pcpyld %[i01], %[a1], %[a0]\n\t"
-      "pcpyud %[f01], %[a0], %[a1]\n\t"
-      "pcpyld %[i23], %[a3], %[a2]\n\t"
-      "pcpyud %[f23], %[a2], %[a3]\n\t"
-      "pmulth %[q], %[dl], %[i01]\n\t"
-      "pmfhl.lh %[p0]\n\t"
-      "pmulth %[q], %[dh], %[i23]\n\t"
-      "pmfhl.lh %[p1]\n\t"
-      "psrlh %[q], %[p0], 8\n\t"
-      "paddh %[p0], %[p0], %[q]\n\t"
-      "psrlh %[q], %[p1], 8\n\t"
-      "paddh %[p1], %[p1], %[q]\n\t"
-      "paddh %[p0], %[p0], %[c1]\n\t"
-      "paddh %[p1], %[p1], %[c1]\n\t"
-      "psrlh %[p0], %[p0], 8\n\t"
-      "psrlh %[p1], %[p1], 8\n\t"
-      "paddh %[p0], %[p0], %[f01]\n\t"
-      "paddh %[p1], %[p1], %[f23]\n\t"
-      "ppacb %[p0], %[p1], %[p0]\n\t"
-      "sq %[p0], 0(%[dst])\n\t"
-      : [d]"=&r"(d),[a0]"=&r"(a0),[a1]"=&r"(a1),[a2]"=&r"(a2),[a3]"=&r"(a3),
-        [i01]"=&r"(i01),[f01]"=&r"(f01),[i23]"=&r"(i23),[f23]"=&r"(f23),
-        [dl]"=&r"(dl),[dh]"=&r"(dh),[p0]"=&r"(p0),[p1]"=&r"(p1),[q]"=&r"(q),
-        [c1]"=&r"(c1)
-      : [dst]"r"(dst),[e0]"r"(e0),[e1]"r"(e1),[e2]"r"(e2),[e3]"r"(e3),
-        [one]"r"(ft_mmi_blend_one)
-      : "memory","hi","lo" );
-  }
-  while ( width-- )
-  {
-    const FT_UInt16*  e = t->e[*coverage++];
-    FT_UInt           c;
-
-    for ( c = 0; c < 4; c++ )
-      dst[c] = (FT_Byte)( ft_bitmap_retro_div255( dst[c] * e[0] ) + e[4 + c] );
-    dst += 4;
-  }
+  if ( t->w[0] == 0xFF00FFU )
+    ft_mmi_blend_row_1( dst, coverage, width, t );
+  else
+    ft_mmi_blend_row_0( dst, coverage, width, t );
 }
 
 #endif /* FTBITMAP_BLEND_MMI_H_ */

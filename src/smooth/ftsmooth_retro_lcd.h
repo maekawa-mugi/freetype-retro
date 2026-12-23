@@ -25,86 +25,257 @@
 
 #include <freetype/internal/ftmmi_mask_retro.h>
 
-/* Masked-quadword form: the first and last aligned quadwords are updated
- * with head/tail masks (bytes outside the span get +0), the interior with
- * four independent quadword adds per iteration.  No scalar edge loops, so
- * it also wins for short spans.  PADDB wraps, as the original does.
+extern void  ft_mmi_lcd_span( FT_Byte*  dst, FT_UInt  n,
+                              unsigned long long  ramp );
+extern void  ft_mmi_lcd_v_rows( FT_Byte*  dst, FT_UInt  n,
+                                unsigned long long  taps, FT_Int  pitch );
+
+__asm__ (
+  ".set push\n"
+  ".set noreorder\n"
+  ".set noat\n"
+  "  .pushsection .text\n"
+  /* ----------------------------------------------------------- LCD spans */
+  /* A filtered span is the difference of two step functions: S rises from 0
+   * to T at the start, E is the same step at the end, and every byte gets
+   * +S-E (mod 256).  Shifting the steps into place with QFSRV replaces the
+   * scalar head/tail loops and the masks.
+   *
+   * void ft_mmi_lcd_span( FT_Byte* dst, FT_UInt n, unsigned long long ramp )
+   * ramp: first eight step bytes h0 h1 h2 h3 T T T T; n + 4 bytes are
+   * touched.  n > 0 */
+  "    .p2align 4\n"
+  "    .ent    ft_mmi_lcd_span\n"
+  "ft_mmi_lcd_span:\n"
+  "    mtsab   $4, 15\n"                      /* 15 - (dst & 15) */
+  "    addu    $5, $4, $5\n"                  /* end = dst + n */
+  "    dsrl32  $8, $6, 0\n"
+  "    pextlw  $8, $8, $8\n"
+  "    addiu   $7, $5, 3\n"
+  "    pcpyld  $8, $8, $8\n"                  /* T x16 */
+  "    srl     $7, $7, 4\n"
+  "    dsrl    $9, $6, 8\n"
+  "    sll     $7, $7, 4\n"                   /* last quad touched */
+  "    dsll32  $10, $6, 24\n"                 /* h0 in byte 7 */
+  "    srl     $4, $4, 4\n"
+  "    dsll32  $11, $8, 24\n"
+  "    sll     $4, $4, 4\n"                   /* first quad */
+  "    or      $9, $9, $11\n"
+  "    pcpyld  $10, $10, $0\n"                /* step >> -15 bytes */
+  "    pcpyld  $9, $8, $9\n"                  /* step >> 1 byte */
+  "    srl     $6, $5, 4\n"
+  "    qfsrv   $12, $9, $10\n"                /* S, first quad */
+  "    qfsrv   $13, $8, $9\n"                 /* S, second quad */
+  "    sll     $6, $6, 4\n"                   /* quad holding the end step */
+  "    lq      $2, 0($4)\n"
+  "    nop\n"
+  "    mtsab   $5, 15\n"
+  "    qfsrv   $14, $9, $10\n"                /* E, first quad */
+  "    qfsrv   $15, $8, $9\n"                 /* E, second quad */
+  "    beq     $4, $6, 3f\n"
+  "     paddb  $2, $2, $12\n"
+  "    sq      $2, 0($4)\n"
+  "    por     $12, $13, $0\n"
+  "    addiu   $4, $4, 16\n"
+  "    subu    $5, $6, $4\n"
+  "    beqz    $5, 25f\n"
+  "     srl    $5, $5, 4\n"
+  /* second quad may still carry the ramp */
+  "    lq      $2, 0($4)\n"
+  "    addiu   $5, $5, -5\n"
+  "    paddb   $2, $2, $12\n"
+  "    por     $12, $8, $0\n"
+  "    sq      $2, 0($4)\n"
+  "    bltz    $5, 2f\n"
+  "     addiu  $4, $4, 16\n"
+  "    .p2align 4\n"
+  "1:\n"
+  "    lq      $2, 0($4)\n"
+  "    lq      $3, 16($4)\n"
+  "    paddb   $2, $2, $8\n"
+  "    lq      $9, 32($4)\n"
+  "    paddb   $3, $3, $8\n"
+  "    lq      $10, 48($4)\n"
+  "    paddb   $9, $9, $8\n"
+  "    sq      $2, 0($4)\n"
+  "    paddb   $10, $10, $8\n"
+  "    sq      $3, 16($4)\n"
+  "    addiu   $5, $5, -4\n"
+  "    sq      $9, 32($4)\n"
+  "    addiu   $4, $4, 64\n"
+  "    bgez    $5, 1b\n"
+  "     sq     $10, -16($4)\n"
+  "2:\n"
+  "    addiu   $5, $5, 4\n"
+  "    beqz    $5, 25f\n"
+  "     nop\n"
+  "21:\n"
+  "    lq      $2, 0($4)\n"
+  "    addiu   $5, $5, -1\n"
+  "    paddb   $2, $2, $8\n"
+  "    addiu   $4, $4, 16\n"
+  "    nop\n"                                 /* R5900 short-loop bug: 7 or more */
+  "    bnez    $5, 21b\n"
+  "     sq     $2, -16($4)\n"
+  "25:\n"
+  "    lq      $2, 0($4)\n"                   /* $4 = end quad */
+  "    por     $13, $8, $0\n"
+  "    paddb   $2, $2, $12\n"
+  "3:\n"
+  "    psubb   $2, $2, $14\n"
+  "    beq     $4, $7, 8f\n"
+  "     sq     $2, 0($4)\n"
+  "    lq      $2, 16($4)\n"
+  "    paddb   $2, $2, $13\n"
+  "    psubb   $2, $2, $15\n"
+  "    jr      $31\n"
+  "     sq     $2, 16($4)\n"
+  "8:\n"
+  "    jr      $31\n"
+  "     nop\n"
+  "    .end    ft_mmi_lcd_span\n"
+
+  /* void ft_mmi_lcd_v_rows( FT_Byte* dst, FT_UInt n, unsigned long long taps,
+   *                      FT_Int pitch )
+   * Adds byte k of taps (mod 256) to n bytes of row k, ft_mmi_k = 0..4.  n > 0 */
+  "    .p2align 4\n"
+  "    .ent    ft_mmi_lcd_v_rows\n"
+  "ft_mmi_lcd_v_rows:\n"
+  "    lui     $9, %hi(ft_mmi_head_mask)\n"
+  "    addiu   $5, $5, -1\n"
+  "    addiu   $9, $9, %lo(ft_mmi_head_mask)\n"
+  "    addiu   $11, $0, 5\n"
+  "1:\n"
+  "    andi    $1, $6, 255\n"
+  "    dsrl    $6, $6, 8\n"
+  "    beqz    $1, 8f\n"
+  "     sll    $2, $1, 8\n"
+  "    or      $1, $1, $2\n"
+  "    andi    $3, $4, 15\n"
+  "    pcpyh   $2, $1\n"
+  "    subu    $10, $4, $3\n"                 /* first quad */
+  "    addu    $8, $4, $5\n"
+  "    sll     $3, $3, 4\n"
+  "    pcpyld  $2, $2, $2\n"                  /* tap x16 */
+  "    addu    $3, $3, $9\n"
+  "    andi    $1, $8, 15\n"
+  "    lq      $24, 0($3)\n"
+  "    subu    $8, $8, $1\n"                  /* last quad */
+  "    sll     $1, $1, 4\n"
+  "    addu    $1, $1, $9\n"
+  "    lq      $25, 16($1)\n"
+  "    pand    $24, $24, $2\n"
+  "    lq      $3, 0($10)\n"
+  "    bne     $10, $8, 2f\n"
+  "     pnor   $25, $25, $0\n"
+  "    pand    $24, $24, $25\n"
+  "    paddb   $3, $3, $24\n"
+  "    b       8f\n"
+  "     sq     $3, 0($10)\n"
+  "2:\n"
+  "    paddb   $3, $3, $24\n"
+  "    subu    $12, $8, $10\n"
+  "    srl     $12, $12, 4\n"
+  "    sq      $3, 0($10)\n"
+  "    addiu   $12, $12, -5\n"                /* interior quads - 4 */
+  "    bltz    $12, 4f\n"
+  "     addiu  $10, $10, 16\n"
+  "    .p2align 4\n"
+  "3:\n"
+  "    lq      $3, 0($10)\n"
+  "    lq      $13, 16($10)\n"
+  "    paddb   $3, $3, $2\n"
+  "    lq      $14, 32($10)\n"
+  "    paddb   $13, $13, $2\n"
+  "    lq      $15, 48($10)\n"
+  "    paddb   $14, $14, $2\n"
+  "    sq      $3, 0($10)\n"
+  "    paddb   $15, $15, $2\n"
+  "    sq      $13, 16($10)\n"
+  "    addiu   $12, $12, -4\n"
+  "    sq      $14, 32($10)\n"
+  "    addiu   $10, $10, 64\n"
+  "    bgez    $12, 3b\n"
+  "     sq     $15, -16($10)\n"
+  "4:\n"
+  "    addiu   $12, $12, 4\n"
+  "    beqz    $12, 6f\n"
+  "     nop\n"
+  "5:\n"
+  "    lq      $3, 0($10)\n"
+  "    addiu   $12, $12, -1\n"
+  "    paddb   $3, $3, $2\n"
+  "    addiu   $10, $10, 16\n"
+  "    nop\n"
+  "    bnez    $12, 5b\n"
+  "     sq     $3, -16($10)\n"
+  "6:\n"
+  "    lq      $3, 0($10)\n"
+  "    pand    $25, $25, $2\n"
+  "    paddb   $3, $3, $25\n"
+  "    sq      $3, 0($10)\n"
+  "8:\n"
+  "    addiu   $11, $11, -1\n"
+  "    bnez    $11, 1b\n"
+  "     addu   $4, $4, $7\n"
+  "    jr      $31\n"
+  "     nop\n"
+  "    .end    ft_mmi_lcd_v_rows\n"
+  "  .popsection\n"
+  ".set pop\n" );
+
+/* dst is the first destination touched, i.e. two bytes to the
+ * left of the first source sample, as in the original smooth renderer.
  */
 static void
-ft_smooth_retro_lcd_add_bytes( unsigned char*  p,
-                               FT_UInt         len,
-                               FT_UInt         increment )
+ft_smooth_retro_lcd_horizontal( unsigned char*        dst,
+                                FT_UInt               len,
+                                FT_Byte               coverage,
+                                const unsigned char*  weight )
 {
-  FT_Byte        raw[31];
-  FT_Byte*       pat = (FT_Byte*)( ( (FT_ULong)raw + 15UL ) & ~15UL );
-  FT_ULong       start, end_incl;
-  FT_Byte*       q;
-  FT_Byte*       qe;
-  FT_UInt        quads;
-  unsigned long long  w;
+  FT_UInt  h0, h1, h2, h3, t;
 
 
-  if ( !len || !(FT_Byte)increment )
+  if ( !len )
     return;
 
-  w = (unsigned long long)(FT_Byte)increment * 0x0101010101010101ULL;
-  ( (unsigned long long*)pat )[0] = w;
-  ( (unsigned long long*)pat )[1] = w;
+  h0 =        ( (FT_UInt)coverage * weight[0] + 85U ) >> 8;
+  h1 = h0 + ( ( (FT_UInt)coverage * weight[1] + 85U ) >> 8 );
+  h2 = h1 + ( ( (FT_UInt)coverage * weight[2] + 85U ) >> 8 );
+  h3 = h2 + ( ( (FT_UInt)coverage * weight[3] + 85U ) >> 8 );
+  t  = h3 + ( ( (FT_UInt)coverage * weight[4] + 85U ) >> 8 );
 
-  start    = (FT_ULong)p;
-  end_incl = start + len - 1;
-  q  = (FT_Byte*)( start & ~15UL );
-  qe = (FT_Byte*)( end_incl & ~15UL );
+  t  = ( t & 255U ) * 0x01010101U;
+  h0 = ( h0 & 255U )           | ( ( h1 & 255U ) << 8 ) |
+       ( ( h2 & 255U ) << 16 ) | ( h3 << 24 );
 
-  if ( q == qe )
-  {
-    ft_mmi_rmw_masked( q, pat, ft_mmi_head_mask[start & 15UL],
-                       ft_mmi_tail_mask[end_incl & 15UL] );
+  ft_mmi_lcd_span( dst, len, ( (unsigned long long)t << 32 ) | h0 );
+}
+
+
+/* Each vertical tap writes a separate bitmap row; both positive and
+ * negative pitch are supported.
+ */
+static void
+ft_smooth_retro_lcd_vertical( unsigned char*        dst,
+                              FT_UInt               len,
+                              FT_Byte               coverage,
+                              const unsigned char*  weight,
+                              FT_Int                pitch )
+{
+  FT_UInt  lo = 0, hi, k;
+
+
+  if ( !len )
     return;
-  }
 
-  ft_mmi_rmw_masked( q, pat, ft_mmi_head_mask[start & 15UL],
-                     ft_mmi_tail_mask[15] );
-  q += 16;
+  for ( k = 0; k < 4; ++k )
+    lo |= ( ( ( (FT_UInt)coverage * weight[k] + 85U ) >> 8 ) & 255U ) <<
+          ( 8 * k );
+  hi = ( ( (FT_UInt)coverage * weight[4] + 85U ) >> 8 ) & 255U;
 
-  quads = (FT_UInt)( ( qe - q ) >> 4 );
-  if ( quads >= 4 )
-  {
-    FT_UInt   blocks = quads >> 2;
-    FT_ULong  pv, t0, t1, t2, t3;
-
-
-    __asm__ volatile (
-      ".set push\n\t" ".set noreorder\n\t"
-      "lq     %0, 0(%7)\n\t"
-      "1:\n\t"
-      "lq     %1, 0(%6)\n\t"
-      "lq     %2, 16(%6)\n\t"
-      "lq     %3, 32(%6)\n\t"
-      "lq     %4, 48(%6)\n\t"
-      "paddb  %1, %1, %0\n\t"
-      "paddb  %2, %2, %0\n\t"
-      "sq     %1, 0(%6)\n\t"
-      "paddb  %3, %3, %0\n\t"
-      "sq     %2, 16(%6)\n\t"
-      "paddb  %4, %4, %0\n\t"
-      "addiu  %5, %5, -1\n\t"
-      "sq     %3, 32(%6)\n\t"
-      "addiu  %6, %6, 64\n\t"
-      "bgtz   %5, 1b\n\t"
-      "sq     %4, -16(%6)\n\t"
-      ".set pop\n\t"
-      : "=&r" ( pv ), "=&r" ( t0 ), "=&r" ( t1 ), "=&r" ( t2 ),
-        "=&r" ( t3 ), "+r" ( blocks ), "+r" ( q )
-      : "r" ( pat )
-      : "memory" );
-    quads &= 3U;
-  }
-  for ( ; quads; quads--, q += 16 )
-    ft_mmi_rmw_masked( q, pat, ft_mmi_tail_mask[15], ft_mmi_tail_mask[15] );
-
-  ft_mmi_rmw_masked( qe, pat, ft_mmi_head_mask[0],
-                     ft_mmi_tail_mask[end_incl & 15UL] );
+  ft_mmi_lcd_v_rows( dst, len, ( (unsigned long long)hi << 32 ) | lo,
+                     pitch );
 }
 
 #else /* !FT_CONFIG_OPTION_MMI_LCD_MASK_SPANS */
@@ -125,7 +296,6 @@ ft_smooth_retro_lcd_add_bytes( unsigned char*  p,
     p[i] = (FT_Byte)( p[i] + delta );
 }
 
-#endif /* !FT_CONFIG_OPTION_MMI_LCD_MASK_SPANS */
 
 
 /* dst is the first destination touched, i.e. two bytes to the
@@ -220,5 +390,7 @@ ft_smooth_retro_lcd_vertical( unsigned char*        dst,
       dst += pitch;
   }
 }
+
+#endif /* !FT_CONFIG_OPTION_MMI_LCD_MASK_SPANS */
 
 #endif /* FTSMOOTH_RETRO_LCD_H_ */

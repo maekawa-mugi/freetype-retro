@@ -2,8 +2,8 @@
  *
  * ftbitmap_mmi_ext.h
  *
- *   Masked-quadword MMI bitmap kernels: GRAY8 / MONO embolden without
- *   scalar edge loops, and a four-way unrolled row OR (PS2 EE R5900).
+ *   MMI bitmap kernels without scalar edge loops: GRAY8 / MONO embolden
+ *   and row OR, for any length and alignment (PS2 EE R5900).
  *
  * This file is part of the FreeType project, and may only be used,
  * modified, and distributed under the terms of the FreeType project
@@ -16,310 +16,436 @@
 
 #include <freetype/internal/ftmmi_mask_retro.h>
 
-/* Every embolden kernel here visits whole 16-byte aligned quadwords that
- * overlap the row.  Quadwords are processed from the last to the first so
- * the previous quadword in memory is still original when it is read;
- * bytes outside the row are masked off on input and written back
- * unchanged.  QFSRV sets the shift-amount register, and three
- * instructions must separate it from the next MTSAB (R5900 hazard).
- */
+extern void  ft_mmi_gray_embolden_1( FT_Byte*  p, FT_Int  n );
+extern void  ft_mmi_gray_embolden_2( FT_Byte*  p, FT_Int  n );
+extern void  ft_mmi_gray_embolden_3( FT_Byte*  p, FT_Int  n );
+extern void  ft_mmi_gray_embolden_4( FT_Byte*  p, FT_Int  n );
+extern void  ft_mmi_mono_embolden_1( FT_Byte*  p, FT_Int  n );
+extern void  ft_mmi_mono_embolden_2( FT_Byte*  p, FT_Int  n );
+extern void  ft_mmi_mono_embolden_3( FT_Byte*  p, FT_Int  n );
+extern void  ft_mmi_mono_embolden_4( FT_Byte*  p, FT_Int  n );
+extern void  ft_mmi_or_row( FT_Byte*  dst, const FT_Byte*  src, FT_Int  n );
 
-#define FT_MMI_X_EMB_TAP( k )                  \
-  "mtsab   $0, " #k "\n\t"                \
-  "qfsrv   %4, %2, %3\n\t"                \
-  "paddub  %5, %5, %4\n\t"                \
-  "nop\n\t" "nop\n\t"
+__asm__ (
+  ".set push\n"
+  ".set noreorder\n"
+  ".set noat\n"
+  "  .pushsection .text\n"
+  /* ------------------------------------------------------- GRAY8 embolden */
+  /* rd = saturated sum of x and its s left neighbours.  xp/yp: previous quad
+   * and its two-pixel sum.  Taps are doubled (1, then 2, then 4 pixels), so
+   * strength 3 needs two funnel shifts and strength 4 three.
+   * On entry the last three instructions must not be QFSRV when s > 1. */
+  ".macro FT_MMI_GRAY_ONE s, rd, x, xp, y, yp, t\n"
+  "  .if \\s > 1\n"
+  "    mtsab   $0, 15\n"
+  "  .endif\n"
+  "    qfsrv   \\t, \\x, \\xp\n"
+  "  .if \\s == 1\n"
+  "    paddub  \\rd, \\x, \\t\n"
+  "  .else\n"
+  "    paddub  \\y, \\x, \\t\n"
+  "    nop\n"
+  "    nop\n"
+  "    mtsab   $0, 14\n"
+  "   .if \\s == 2\n"
+  "    qfsrv   \\t, \\x, \\xp\n"
+  "   .else\n"
+  "    qfsrv   \\t, \\y, \\yp\n"
+  "   .endif\n"
+  "    paddub  \\rd, \\y, \\t\n"
+  "   .if \\s == 4\n"
+  "    nop\n"
+  "    nop\n"
+  "    mtsab   $0, 12\n"
+  "    qfsrv   \\t, \\x, \\xp\n"
+  "    paddub  \\rd, \\rd, \\t\n"
+  "   .endif\n"
+  "  .endif\n"
+  ".endm\n"
 
-#define FT_MMI_X_EMB_QUAD( TAPS )                                              \
-  __asm__ volatile (                                                      \
-    ".set push\n\t" ".set noreorder\n\t"                                  \
-    "lq      %1, 0(%0)\n\t"        /* original quad          */           \
-    "lq      %3, 0(%6)\n\t"        /* previous quad          */           \
-    "lq      %4, 0(%7)\n\t"        /* prev mask              */           \
-    "lq      %2, 0(%8)\n\t"        /* in mask                */           \
-    "pand    %3, %3, %4\n\t"                                              \
-    "pand    %2, %1, %2\n\t"       /* cur = orig & inmask    */           \
-    "por     %5, %2, $0\n\t"       /* acc = cur              */           \
-    "nop\n\t" "nop\n\t"                                                   \
-    TAPS                                                                  \
-    "lq      %3, 0(%9)\n\t"                                               \
-    "lq      %4, 0(%10)\n\t"                                              \
-    "pxor    %2, %1, %5\n\t"       /* orig ^ acc             */           \
-    "pand    %3, %3, %4\n\t"       /* out mask               */           \
-    "pand    %2, %2, %3\n\t"                                              \
-    "pxor    %1, %1, %2\n\t"       /* orig ^ ((orig^acc)&m)  */           \
-    "sq      %1, 0(%0)\n\t"                                               \
-    ".set pop\n\t"                                                        \
-    : "+r" ( q ), "=&r" ( orig ), "=&r" ( cur ), "=&r" ( prev ),          \
-      "=&r" ( t ), "=&r" ( acc )                                          \
-    : "r" ( prevp ), "r" ( pm ), "r" ( im ), "r" ( om1 ), "r" ( om2 )     \
-    : "memory" )
+  /* void ft_mmi_gray_embolden_<s>( FT_Byte* p, FT_Int n ) */
+  ".macro FT_MMI_GRAY_EMBOLDEN s\n"
+  "    .p2align 4\n"
+  "    .ent    ft_mmi_gray_embolden_\\s\n"
+  "ft_mmi_gray_embolden_\\s:\n"
+  "    blez    $5, 9f\n"
+  "     nop\n"
+  "    FT_MMI_ROW_SETUP\n"
+  "    lq      $12, 0($4)\n"
+  "    mtsab   $0, 15\n"
+  "    pand    $2, $12, $24\n"                /* pixels left of the row count as 0 */
+  "    FT_MMI_GRAY_ONE \\s, $14, $2, $0, $10, $0, $13\n"
+  "    bne     $4, $8, 1f\n"
+  "     pxor   $14, $14, $12\n"
+  "    pand    $24, $24, $25\n"
+  "1:  pand    $14, $14, $24\n"
+  "    por     $6, $2, $0\n"
+  "    pxor    $14, $14, $12\n"
+  "    por     $7, $10, $0\n"
+  "    beq     $4, $8, 9f\n"
+  "     sq     $14, 0($4)\n"
+  "    subu    $5, $8, $4\n"
+  "    srl     $5, $5, 4\n"
+  "    addiu   $5, $5, -3\n"                  /* interior quads - 2 */
+  "    bltz    $5, 3f\n"
+  "     addiu  $4, $4, 16\n"
+  "    .p2align 4\n"
+  "2:\n"                                      /* two quads, SA shared */
+  "    lq      $2, 0($4)\n"
+  "  .if \\s > 1\n"
+  "    mtsab   $0, 15\n"
+  "  .endif\n"
+  "    lq      $3, 16($4)\n"
+  "    qfsrv   $12, $2, $6\n"
+  "    addiu   $5, $5, -2\n"
+  "    qfsrv   $13, $3, $2\n"
+  "  .if \\s == 1\n"
+  "    paddub  $14, $2, $12\n"
+  "    por     $6, $3, $0\n"
+  "    paddub  $15, $3, $13\n"
+  "  .else\n"
+  "    paddub  $10, $2, $12\n"
+  "    paddub  $11, $3, $13\n"
+  "    addiu   $4, $4, 32\n"
+  "    mtsab   $0, 14\n"
+  "   .if \\s == 2\n"
+  "    qfsrv   $12, $2, $6\n"
+  "    qfsrv   $13, $3, $2\n"
+  "    paddub  $14, $10, $12\n"
+  "    paddub  $15, $11, $13\n"
+  "    por     $6, $3, $0\n"
+  "   .else\n"
+  "    qfsrv   $12, $10, $7\n"
+  "    qfsrv   $13, $11, $10\n"
+  "    paddub  $14, $10, $12\n"
+  "    paddub  $15, $11, $13\n"
+  "    por     $7, $11, $0\n"
+  "    .if \\s == 4\n"
+  "    mtsab   $0, 12\n"
+  "    qfsrv   $12, $2, $6\n"
+  "    qfsrv   $13, $3, $2\n"
+  "    paddub  $14, $14, $12\n"
+  "    paddub  $15, $15, $13\n"
+  "    .endif\n"
+  "    por     $6, $3, $0\n"
+  "   .endif\n"
+  "  .endif\n"
+  "  .if \\s == 1\n"
+  "    sq      $14, 0($4)\n"
+  "    addiu   $4, $4, 32\n"
+  "    bgez    $5, 2b\n"
+  "     sq     $15, -16($4)\n"
+  "  .else\n"
+  "    sq      $14, -32($4)\n"
+  "    bgez    $5, 2b\n"
+  "     sq     $15, -16($4)\n"
+  "  .endif\n"
+  "3:\n"
+  "    addiu   $5, $5, 1\n"
+  "    bnez    $5, 4f\n"                      /* 0: one interior quad left */
+  "     lq     $2, 0($4)\n"
+  "    nop\n"
+  "    FT_MMI_GRAY_ONE \\s, $14, $2, $6, $10, $7, $13\n"
+  "    por     $6, $2, $0\n"
+  "    por     $7, $10, $0\n"
+  "    sq      $14, 0($4)\n"
+  "    addiu   $4, $4, 16\n"
+  "    lq      $2, 0($4)\n"
+  "4:\n"
+  "    nop\n"
+  "    nop\n"
+  "    FT_MMI_GRAY_ONE \\s, $14, $2, $6, $10, $7, $13\n"
+  "    pxor    $14, $14, $2\n"
+  "    pand    $14, $14, $25\n"
+  "    pxor    $14, $14, $2\n"
+  "    sq      $14, 0($4)\n"
+  "9:\n"
+  "    jr      $31\n"
+  "     nop\n"
+  "    .end    ft_mmi_gray_embolden_\\s\n"
+  ".endm\n"
+
+  "    FT_MMI_GRAY_EMBOLDEN 1\n"
+  "    FT_MMI_GRAY_EMBOLDEN 2\n"
+  "    FT_MMI_GRAY_EMBOLDEN 3\n"
+  "    FT_MMI_GRAY_EMBOLDEN 4\n"
+
+  /* -------------------------------------------------------- MONO embolden */
+  /* Each byte is widened to (left neighbour << 8 | byte), so a plain halfword
+   * shift carries bits across the byte boundary; the OR is doubled. */
+  ".macro FT_MMI_MONO_ONE s, rd, x, xp, t, lo, hi\n"
+  "    qfsrv   \\t, \\x, \\xp\n"              /* SA stays 15 for the whole row */
+  "    pextlb  \\lo, \\t, \\x\n"
+  "    pextub  \\hi, \\t, \\x\n"
+  "    psrlh   \\t, \\lo, 1\n"
+  "    por     \\lo, \\lo, \\t\n"
+  "    psrlh   \\t, \\hi, 1\n"
+  "    por     \\hi, \\hi, \\t\n"
+  "  .if \\s > 1\n"
+  "   .if \\s == 2\n"
+  "    psrlh   \\t, \\lo, 1\n"
+  "    por     \\lo, \\lo, \\t\n"
+  "    psrlh   \\t, \\hi, 1\n"
+  "    por     \\hi, \\hi, \\t\n"
+  "   .else\n"
+  "    psrlh   \\t, \\lo, 2\n"
+  "    por     \\lo, \\lo, \\t\n"
+  "    psrlh   \\t, \\hi, 2\n"
+  "    por     \\hi, \\hi, \\t\n"
+  "   .endif\n"
+  "  .endif\n"
+  "  .if \\s == 4\n"
+  "    psrlh   \\t, \\lo, 1\n"
+  "    por     \\lo, \\lo, \\t\n"
+  "    psrlh   \\t, \\hi, 1\n"
+  "    por     \\hi, \\hi, \\t\n"
+  "  .endif\n"
+  "    ppacb   \\rd, \\hi, \\lo\n"
+  ".endm\n"
+
+  /* void ft_mmi_mono_embolden_<s>( FT_Byte* p, FT_Int n ) */
+  ".macro FT_MMI_MONO_EMBOLDEN s\n"
+  "    .p2align 4\n"
+  "    .ent    ft_mmi_mono_embolden_\\s\n"
+  "ft_mmi_mono_embolden_\\s:\n"
+  "    blez    $5, 9f\n"
+  "     nop\n"
+  "    FT_MMI_ROW_SETUP\n"
+  "    mtsab   $0, 15\n"
+  "    lq      $12, 0($4)\n"
+  "    pand    $6, $12, $24\n"
+  "    FT_MMI_MONO_ONE \\s, $14, $6, $0, $13, $10, $11\n"
+  "    bne     $4, $8, 1f\n"
+  "     pxor   $14, $14, $12\n"
+  "    pand    $24, $24, $25\n"
+  "1:  pand    $14, $14, $24\n"
+  "    pxor    $14, $14, $12\n"
+  "    beq     $4, $8, 9f\n"
+  "     sq     $14, 0($4)\n"
+  "    addiu   $4, $4, 16\n"
+  "    beq     $4, $8, 3f\n"
+  "     lq     $2, 0($4)\n"
+  "    .p2align 4\n"
+  "2:\n"
+  "    FT_MMI_MONO_ONE \\s, $14, $2, $6, $13, $10, $11\n"
+  "    addiu   $4, $4, 16\n"
+  "    por     $6, $2, $0\n"
+  "    lq      $2, 0($4)\n"
+  "    bne     $4, $8, 2b\n"
+  "     sq     $14, -16($4)\n"
+  "3:\n"
+  "    FT_MMI_MONO_ONE \\s, $14, $2, $6, $13, $10, $11\n"
+  "    pxor    $14, $14, $2\n"
+  "    pand    $14, $14, $25\n"
+  "    pxor    $14, $14, $2\n"
+  "    sq      $14, 0($4)\n"
+  "9:\n"
+  "    jr      $31\n"
+  "     nop\n"
+  "    .end    ft_mmi_mono_embolden_\\s\n"
+  ".endm\n"
+
+  "    FT_MMI_MONO_EMBOLDEN 1\n"
+  "    FT_MMI_MONO_EMBOLDEN 2\n"
+  "    FT_MMI_MONO_EMBOLDEN 3\n"
+  "    FT_MMI_MONO_EMBOLDEN 4\n"
+
+  /* --------------------------------------------------------------- row OR */
+  /* void ft_mmi_or_row( FT_Byte* dst, const FT_Byte* src, FT_Int n )
+   * Any relative alignment: src is streamed through the funnel shifter. */
+  "    .p2align 4\n"
+  "    .ent    ft_mmi_or_row\n"
+  "ft_mmi_or_row:\n"
+  "    blez    $6, 9f\n"
+  "     addu   $13, $5, $6\n"
+  "    addiu   $13, $13, -1\n"
+  "    srl     $13, $13, 4\n"
+  "    sll     $13, $13, 4\n"                 /* last src quad */
+  "    por     $12, $5, $0\n"                 /* src */
+  "    andi    $1, $4, 15\n"
+  "    subu    $7, $5, $1\n"                  /* src byte that lands on dst quad byte 0 */
+  "    por     $5, $6, $0\n"
+  "    FT_MMI_ROW_SETUP\n"
+  "    mtsab   $7, 0\n"
+  "    srl     $12, $12, 4\n"
+  "    sll     $12, $12, 4\n"                 /* first src quad */
+  "    srl     $7, $7, 4\n"
+  "    sll     $7, $7, 4\n"
+  "    addiu   $7, $7, 16\n"
+  "    lq      $14, 0($12)\n"
+  "    sltu    $1, $13, $7\n"
+  "    por     $9, $7, $0\n"
+  "    movn    $9, $13, $1\n"
+  "    lq      $15, 0($9)\n"
+  "    lq      $3, 0($4)\n"
+  "    qfsrv   $2, $15, $14\n"
+  "    pand    $2, $2, $24\n"
+  "    bne     $4, $8, 1f\n"
+  "     nop\n"
+  "    pand    $2, $2, $25\n"
+  "    por     $3, $3, $2\n"
+  "    jr      $31\n"
+  "     sq     $3, 0($4)\n"
+  "1:\n"
+  "    por     $3, $3, $2\n"
+  "    sq      $3, 0($4)\n"
+  "    subu    $5, $8, $4\n"
+  "    srl     $5, $5, 4\n"
+  "    addiu   $5, $5, -5\n"                  /* interior quads - 4 */
+  "    bltz    $5, 3f\n"
+  "     addiu  $4, $4, 16\n"
+  "    .p2align 4\n"
+  "2:\n"
+  "    lq      $2, 16($7)\n"
+  "    lq      $3, 32($7)\n"
+  "    qfsrv   $14, $2, $15\n"
+  "    lq      $6, 48($7)\n"
+  "    qfsrv   $2, $3, $2\n"
+  "    lq      $15, 64($7)\n"
+  "    qfsrv   $3, $6, $3\n"
+  "    lq      $9, 0($4)\n"
+  "    qfsrv   $6, $15, $6\n"
+  "    lq      $10, 16($4)\n"
+  "    por     $14, $14, $9\n"
+  "    lq      $11, 32($4)\n"
+  "    por     $2, $2, $10\n"
+  "    lq      $12, 48($4)\n"
+  "    por     $3, $3, $11\n"
+  "    sq      $14, 0($4)\n"
+  "    por     $6, $6, $12\n"
+  "    sq      $2, 16($4)\n"
+  "    addiu   $5, $5, -4\n"
+  "    sq      $3, 32($4)\n"
+  "    addiu   $7, $7, 64\n"
+  "    addiu   $4, $4, 64\n"
+  "    bgez    $5, 2b\n"
+  "     sq     $6, -16($4)\n"
+  "3:\n"
+  "    addiu   $5, $5, 4\n"
+  "    beqz    $5, 5f\n"
+  "     nop\n"
+  "4:\n"
+  "    lq      $2, 16($7)\n"
+  "    lq      $3, 0($4)\n"
+  "    qfsrv   $14, $2, $15\n"
+  "    addiu   $7, $7, 16\n"
+  "    por     $14, $14, $3\n"
+  "    addiu   $5, $5, -1\n"
+  "    por     $15, $2, $0\n"
+  "    addiu   $4, $4, 16\n"
+  "    bnez    $5, 4b\n"
+  "     sq     $14, -16($4)\n"
+  "5:\n"
+  "    addiu   $7, $7, 16\n"
+  "    sltu    $1, $13, $7\n"
+  "    movn    $7, $13, $1\n"
+  "    lq      $2, 0($7)\n"
+  "    lq      $3, 0($4)\n"
+  "    qfsrv   $14, $2, $15\n"
+  "    pand    $14, $14, $25\n"
+  "    por     $14, $14, $3\n"
+  "    sq      $14, 0($4)\n"
+  "9:\n"
+  "    jr      $31\n"
+  "     nop\n"
+  "    .end    ft_mmi_or_row\n"
+  "  .popsection\n"
+  ".set pop\n" );
 
 static void
-ft_bitmap_mmi_gray8_embolden_mq( FT_Byte*  p,
-                       FT_Int    n,
-                       FT_Int    strength )
+ft_bitmap_mmi_gray_embolden_row( FT_Byte*  p,
+                                FT_Int    n,
+                                FT_Int    strength )
 {
-  FT_ULong  start = (FT_ULong)p;
-  FT_ULong  last  = start + (FT_ULong)n - 1UL;
-  FT_Byte*  q0    = (FT_Byte*)( start & ~15UL );
-  FT_Int    nq    = (FT_Int)( ( ( last & ~15UL ) - (FT_ULong)q0 ) >> 4 ) + 1;
-  const FT_Byte*  head = ft_mmi_head_mask[start & 15UL];
-  const FT_Byte*  tail = ft_mmi_tail_mask[last & 15UL];
-  FT_Int    i;
-
-
-  if ( n <= 0 )
-    return;
-
-  for ( i = nq - 1; i >= 0; i-- )
+  switch ( strength )
   {
-    FT_Byte*        q     = q0 + ( (FT_ULong)i << 4 );
-    const FT_Byte*  prevp = i ? q - 16 : ft_mmi_zero16;
-    const FT_Byte*  pm    = i == 1 ? head : ft_mmi_ones16;
-    const FT_Byte*  im    = i == 0 ? head : ft_mmi_ones16;
-    const FT_Byte*  om1   = i == 0 ? head : ft_mmi_ones16;
-    const FT_Byte*  om2   = i == nq - 1 ? tail : ft_mmi_ones16;
-    FT_ULong        orig, cur, prev, t, acc;
-
-
-    switch ( strength )
-    {
-    case 1:  FT_MMI_X_EMB_QUAD( FT_MMI_X_EMB_TAP( 15 ) ); break;
-    case 2:  FT_MMI_X_EMB_QUAD( FT_MMI_X_EMB_TAP( 15 ) FT_MMI_X_EMB_TAP( 14 ) ); break;
-    case 3:  FT_MMI_X_EMB_QUAD( FT_MMI_X_EMB_TAP( 15 ) FT_MMI_X_EMB_TAP( 14 )
-                           FT_MMI_X_EMB_TAP( 13 ) ); break;
-    default: FT_MMI_X_EMB_QUAD( FT_MMI_X_EMB_TAP( 15 ) FT_MMI_X_EMB_TAP( 14 )
-                           FT_MMI_X_EMB_TAP( 13 ) FT_MMI_X_EMB_TAP( 12 ) ); break;
-    }
+  case 1:  ft_mmi_gray_embolden_1( p, n ); break;
+  case 2:  ft_mmi_gray_embolden_2( p, n ); break;
+  case 3:  ft_mmi_gray_embolden_3( p, n ); break;
+  default: ft_mmi_gray_embolden_4( p, n ); break;
   }
 }
-#undef FT_MMI_X_EMB_QUAD
-#undef FT_MMI_X_EMB_TAP
 
-#define FT_MMI_X_R16( v )  v,v,v,v,v,v,v,v,v,v,v,v,v,v,v,v
-static const FT_Byte ft_bitmap_mmi_mono_r[4][16] __attribute__(( aligned( 16 ) )) = {
-  { FT_MMI_X_R16( 0x7F ) }, { FT_MMI_X_R16( 0x3F ) }, { FT_MMI_X_R16( 0x1F ) },
-  { FT_MMI_X_R16( 0x0F ) }
-};
-static const FT_Byte ft_bitmap_mmi_mono_l[4][16] __attribute__(( aligned( 16 ) )) = {
-  { FT_MMI_X_R16( 0x80 ) }, { FT_MMI_X_R16( 0xC0 ) }, { FT_MMI_X_R16( 0xE0 ) },
-  { FT_MMI_X_R16( 0xF0 ) }
-};
-#undef FT_MMI_X_R16
-
-#define FT_MMI_X_MONO_TAP( k, off )                \
-  "psrlh   %5, %2, " #k "\n\t"                \
-  "lq      %6, " #off "(%11)\n\t"             \
-  "psllh   %7, %4, " #k "\n\t"                \
-  "pand    %5, %5, %6\n\t"                    \
-  "lq      %6, " #off "(%12)\n\t"             \
-  "por     %8, %8, %5\n\t"                    \
-  "pand    %7, %7, %6\n\t"                    \
-  "por     %8, %8, %7\n\t"
-
-/* shift counts for the left-moving previous byte are (8-k) */
-#define FT_MMI_X_MONO_TAPS1  FT_MMI_X_MONO_TAP( 1, 0 )
-#define FT_MMI_X_MONO_QUAD( TAPS )                                             \
-  __asm__ volatile (                                                      \
-    ".set push\n\t" ".set noreorder\n\t"                                  \
-    "lq      %1, 0(%0)\n\t"                                               \
-    "lq      %3, 0(%13)\n\t"                                              \
-    "lq      %5, 0(%14)\n\t"                                              \
-    "lq      %2, 0(%15)\n\t"                                              \
-    "pand    %3, %3, %5\n\t"                                              \
-    "pand    %2, %1, %2\n\t"                                              \
-    "mtsab   $0, 15\n\t"                                                  \
-    "por     %8, %2, $0\n\t"                                              \
-    "nop\n\t" "nop\n\t"                                                   \
-    "qfsrv   %4, %2, %3\n\t"                                              \
-    "nop\n\t" "nop\n\t" "nop\n\t"                                         \
-    TAPS                                                                  \
-    "lq      %3, 0(%9)\n\t"                                               \
-    "lq      %5, 0(%10)\n\t"                                              \
-    "pxor    %2, %1, %8\n\t"                                              \
-    "pand    %3, %3, %5\n\t"                                              \
-    "pand    %2, %2, %3\n\t"                                              \
-    "pxor    %1, %1, %2\n\t"                                              \
-    "sq      %1, 0(%0)\n\t"                                               \
-    ".set pop\n\t"                                                        \
-    : "+r" ( q ), "=&r" ( orig ), "=&r" ( cur ), "=&r" ( prev ),          \
-      "=&r" ( nb ), "=&r" ( t1 ), "=&r" ( mk ), "=&r" ( t2 ),            \
-      "=&r" ( acc )                                                       \
-    : "r" ( om1 ), "r" ( om2 ), "r" ( mr ), "r" ( ml ),                  \
-      "r" ( prevp ), "r" ( pm ), "r" ( im )                               \
-    : "memory" )
 
 static void
-ft_bitmap_mmi_mono_embolden_mq( FT_Byte*  p,
-                      FT_Int    n,
-                      FT_Int    strength )
+ft_bitmap_mmi_mono_embolden_row( FT_Byte*  p,
+                                FT_Int    n,
+                                FT_Int    strength )
 {
-  FT_ULong  start = (FT_ULong)p;
-  FT_ULong  last  = start + (FT_ULong)n - 1UL;
-  FT_Byte*  q0    = (FT_Byte*)( start & ~15UL );
-  FT_Int    nq    = (FT_Int)( ( ( last & ~15UL ) - (FT_ULong)q0 ) >> 4 ) + 1;
-  const FT_Byte*  head = ft_mmi_head_mask[start & 15UL];
-  const FT_Byte*  tail = ft_mmi_tail_mask[last & 15UL];
-  const FT_Byte*  mr = &ft_bitmap_mmi_mono_r[0][0];
-  const FT_Byte*  ml = &ft_bitmap_mmi_mono_l[0][0];
-  FT_Int    i;
-
-
-  if ( n <= 0 )
-    return;
-
-  for ( i = nq - 1; i >= 0; i-- )
+  switch ( strength )
   {
-    FT_Byte*        q     = q0 + ( (FT_ULong)i << 4 );
-    const FT_Byte*  prevp = i ? q - 16 : ft_mmi_zero16;
-    const FT_Byte*  pm    = i == 1 ? head : ft_mmi_ones16;
-    const FT_Byte*  im    = i == 0 ? head : ft_mmi_ones16;
-    const FT_Byte*  om1   = i == 0 ? head : ft_mmi_ones16;
-    const FT_Byte*  om2   = i == nq - 1 ? tail : ft_mmi_ones16;
-    FT_ULong        orig, cur, prev, nb, t1, mk, t2, acc;
-
-
-    /* The "<< (8-k)" operand shifts must differ from the ">> k" ones, so
-     * write each tap out with its own two immediates.                   */
-    switch ( strength )
-    {
-    case 1:
-      FT_MMI_X_MONO_QUAD(
-        "psrlh   %5, %2, 1\n\t" "lq %6, 0(%11)\n\t" "psllh %7, %4, 7\n\t"
-        "pand    %5, %5, %6\n\t" "lq %6, 0(%12)\n\t" "por %8, %8, %5\n\t"
-        "pand    %7, %7, %6\n\t" "por %8, %8, %7\n\t" );
-      break;
-    case 2:
-      FT_MMI_X_MONO_QUAD(
-        "psrlh   %5, %2, 1\n\t" "lq %6, 0(%11)\n\t" "psllh %7, %4, 7\n\t"
-        "pand    %5, %5, %6\n\t" "lq %6, 0(%12)\n\t" "por %8, %8, %5\n\t"
-        "pand    %7, %7, %6\n\t" "por %8, %8, %7\n\t"
-        "psrlh   %5, %2, 2\n\t" "lq %6, 16(%11)\n\t" "psllh %7, %4, 6\n\t"
-        "pand    %5, %5, %6\n\t" "lq %6, 16(%12)\n\t" "por %8, %8, %5\n\t"
-        "pand    %7, %7, %6\n\t" "por %8, %8, %7\n\t" );
-      break;
-    case 3:
-      FT_MMI_X_MONO_QUAD(
-        "psrlh   %5, %2, 1\n\t" "lq %6, 0(%11)\n\t" "psllh %7, %4, 7\n\t"
-        "pand    %5, %5, %6\n\t" "lq %6, 0(%12)\n\t" "por %8, %8, %5\n\t"
-        "pand    %7, %7, %6\n\t" "por %8, %8, %7\n\t"
-        "psrlh   %5, %2, 2\n\t" "lq %6, 16(%11)\n\t" "psllh %7, %4, 6\n\t"
-        "pand    %5, %5, %6\n\t" "lq %6, 16(%12)\n\t" "por %8, %8, %5\n\t"
-        "pand    %7, %7, %6\n\t" "por %8, %8, %7\n\t"
-        "psrlh   %5, %2, 3\n\t" "lq %6, 32(%11)\n\t" "psllh %7, %4, 5\n\t"
-        "pand    %5, %5, %6\n\t" "lq %6, 32(%12)\n\t" "por %8, %8, %5\n\t"
-        "pand    %7, %7, %6\n\t" "por %8, %8, %7\n\t" );
-      break;
-    default:
-      FT_MMI_X_MONO_QUAD(
-        "psrlh   %5, %2, 1\n\t" "lq %6, 0(%11)\n\t" "psllh %7, %4, 7\n\t"
-        "pand    %5, %5, %6\n\t" "lq %6, 0(%12)\n\t" "por %8, %8, %5\n\t"
-        "pand    %7, %7, %6\n\t" "por %8, %8, %7\n\t"
-        "psrlh   %5, %2, 2\n\t" "lq %6, 16(%11)\n\t" "psllh %7, %4, 6\n\t"
-        "pand    %5, %5, %6\n\t" "lq %6, 16(%12)\n\t" "por %8, %8, %5\n\t"
-        "pand    %7, %7, %6\n\t" "por %8, %8, %7\n\t"
-        "psrlh   %5, %2, 3\n\t" "lq %6, 32(%11)\n\t" "psllh %7, %4, 5\n\t"
-        "pand    %5, %5, %6\n\t" "lq %6, 32(%12)\n\t" "por %8, %8, %5\n\t"
-        "pand    %7, %7, %6\n\t" "por %8, %8, %7\n\t"
-        "psrlh   %5, %2, 4\n\t" "lq %6, 48(%11)\n\t" "psllh %7, %4, 4\n\t"
-        "pand    %5, %5, %6\n\t" "lq %6, 48(%12)\n\t" "por %8, %8, %5\n\t"
-        "pand    %7, %7, %6\n\t" "por %8, %8, %7\n\t" );
-      break;
-    }
+  case 1:  ft_mmi_mono_embolden_1( p, n ); break;
+  case 2:  ft_mmi_mono_embolden_2( p, n ); break;
+  case 3:  ft_mmi_mono_embolden_3( p, n ); break;
+  default: ft_mmi_mono_embolden_4( p, n ); break;
   }
 }
-#undef FT_MMI_X_MONO_QUAD
-#undef FT_MMI_X_MONO_TAP
-#undef FT_MMI_X_MONO_TAPS1
 
-/* Row-length dispatch for GRAY8 embolden: masked quadwords for short rows
- * (no scalar edge loops), the software-pipelined block loop for long ones.
+/* Everything 16-byte aligned: no edges and no funnel shift needed.  This
+ * is the one shape where the general kernel lost on hardware.
  */
 static void
-ft_bitmap_mmi_gray8_embolden_auto( FT_Byte*  p,
-                         FT_Int    n,
-                         FT_Int    strength )
+ft_bitmap_mmi_or_row_aligned( FT_Byte*        dst,
+                              const FT_Byte*  src,
+                              FT_Int          n )
 {
-  if ( n <= 96 )
-    ft_bitmap_mmi_gray8_embolden_mq( p, n, strength );
+  FT_UInt         blocks = (FT_UInt)n >> 6;
+  FT_ULong        d0, d1, d2, d3, s0, s1, s2, s3;
+  FT_Byte*        dp = dst;
+  const FT_Byte*  sp = src;
+
+
+  __asm__ volatile (
+    ".set push\n\t" ".set noreorder\n\t"
+    "1:\n\t"
+    "lq     %0, 0(%9)\n\t"
+    "lq     %4, 0(%10)\n\t"
+    "lq     %1, 16(%9)\n\t"
+    "lq     %5, 16(%10)\n\t"
+    "lq     %2, 32(%9)\n\t"
+    "lq     %6, 32(%10)\n\t"
+    "lq     %3, 48(%9)\n\t"
+    "lq     %7, 48(%10)\n\t"
+    "por    %0, %0, %4\n\t"
+    "por    %1, %1, %5\n\t"
+    "sq     %0, 0(%9)\n\t"
+    "por    %2, %2, %6\n\t"
+    "sq     %1, 16(%9)\n\t"
+    "por    %3, %3, %7\n\t"
+    "addiu  %8, %8, -1\n\t"
+    "sq     %2, 32(%9)\n\t"
+    "addiu  %9, %9, 64\n\t"
+    "addiu  %10, %10, 64\n\t"
+    "bgtz   %8, 1b\n\t"
+    "sq     %3, -16(%9)\n\t"
+    ".set pop\n\t"
+    : "=&r" ( d0 ), "=&r" ( d1 ), "=&r" ( d2 ), "=&r" ( d3 ),
+      "=&r" ( s0 ), "=&r" ( s1 ), "=&r" ( s2 ), "=&r" ( s3 ),
+      "+r" ( blocks ), "+r" ( dp ), "+r" ( sp )
+    :
+    : "memory" );
+
+  for ( n &= 63; n > 0; n -= 16, dp += 16, sp += 16 )
+    __asm__ volatile ( "lq  %0, 0(%2)\n\t"
+                       "lq  %1, 0(%3)\n\t"
+                       "por %0, %0, %1\n\t"
+                       "sq  %0, 0(%2)\n\t"
+                       : "=&r" ( d0 ), "=&r" ( s0 )
+                       : "r" ( dp ), "r" ( sp )
+                       : "memory" );
+}
+
+
+static void
+ft_bitmap_mmi_or_row_any( FT_Byte*        dst,
+                          const FT_Byte*  src,
+                          FT_Int          n )
+{
+  if ( n >= 64 && !( ( (FT_ULong)dst | (FT_ULong)src | (FT_ULong)n ) & 15 ) )
+    ft_bitmap_mmi_or_row_aligned( dst, src, n );
   else
-    ft_bitmap_mmi_gray8_embolden_small( p, n, strength );
-}
-
-static void
-ft_bitmap_mmi_or_row_unroll( FT_Byte*        dst,
-                   const FT_Byte*  src,
-                   FT_Int          pitch )
-{
-  FT_Int  i = 0;
-
-
-  if ( ( (FT_ULong)dst & 15UL ) == ( (FT_ULong)src & 15UL ) )
-  {
-    while ( i < pitch && ( (FT_ULong)( dst + i ) & 15UL ) != 0 )
-    {
-      dst[i] |= src[i];
-      i++;
-    }
-
-    if ( pitch - i >= 64 )
-    {
-      FT_UInt   blocks = (FT_UInt)( ( pitch - i ) >> 6 );
-      FT_ULong  d0, d1, d2, d3, s0, s1, s2, s3;
-      FT_Byte*  dp = dst + i;
-      const FT_Byte*  sp = src + i;
-
-
-      i += (FT_Int)( blocks << 6 );
-      __asm__ volatile (
-        ".set push\n\t" ".set noreorder\n\t"
-        "1:\n\t"
-        "lq     %0, 0(%9)\n\t"
-        "lq     %4, 0(%10)\n\t"
-        "lq     %1, 16(%9)\n\t"
-        "lq     %5, 16(%10)\n\t"
-        "lq     %2, 32(%9)\n\t"
-        "lq     %6, 32(%10)\n\t"
-        "lq     %3, 48(%9)\n\t"
-        "lq     %7, 48(%10)\n\t"
-        "por    %0, %0, %4\n\t"
-        "por    %1, %1, %5\n\t"
-        "sq     %0, 0(%9)\n\t"
-        "por    %2, %2, %6\n\t"
-        "sq     %1, 16(%9)\n\t"
-        "por    %3, %3, %7\n\t"
-        "addiu  %8, %8, -1\n\t"
-        "sq     %2, 32(%9)\n\t"
-        "addiu  %9, %9, 64\n\t"
-        "addiu  %10, %10, 64\n\t"
-        "bgtz   %8, 1b\n\t"
-        "sq     %3, -16(%9)\n\t"
-        ".set pop\n\t"
-        : "=&r" ( d0 ), "=&r" ( d1 ), "=&r" ( d2 ), "=&r" ( d3 ),
-          "=&r" ( s0 ), "=&r" ( s1 ), "=&r" ( s2 ), "=&r" ( s3 ),
-          "+r" ( blocks ), "+r" ( dp ), "+r" ( sp )
-        :
-        : "memory" );
-    }
-
-    for ( ; pitch - i >= 16; i += 16 )
-    {
-      FT_ULong  d, s;
-
-
-      __asm__ volatile ( "lq  %0, 0(%2)\n\t"
-                         "lq  %1, 0(%3)\n\t"
-                         "por %0, %0, %1\n\t"
-                         "sq  %0, 0(%2)\n\t"
-                         : "=&r" ( d ), "=&r" ( s )
-                         : "r" ( dst + i ), "r" ( src + i )
-                         : "memory" );
-    }
-  }
-
-  for ( ; i < pitch; i++ )
-    dst[i] |= src[i];
+    ft_mmi_or_row( dst, src, n );
 }
 
 #endif /* FTBITMAP_MMI_EXT_H_ */

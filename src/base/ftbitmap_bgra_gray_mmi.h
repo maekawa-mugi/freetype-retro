@@ -24,7 +24,7 @@
  *   l = ( 4731*B*B + 46868*G*G + 13937*R*R ) >> 16;
  *   output = A ? A - l / A : 0;
  *
- * Four pixels at a time, B*B, G*G and R*R come from PMULTH.  With
+ * Four pixels at a time, B*B, G*G and R*R come from two PMULTH.  With
  * y = x*x - 32768 and the green weight reduced by 65536 the three weights
  * sum to zero, so
  *
@@ -34,15 +34,6 @@
  * The division by A uses a reciprocal that is exact for 0 <= l <= 65025.
  * No lookup tables are built per call.
  */
-
-static const FT_Byte ft_bgra_gray_mmi_c[5][16] __attribute__((aligned(16))) = {
-  {0xff,0,0xff,0,0xff,0,0xff,0,0xff,0,0xff,0,0xff,0,0xff,0}, /* mask */
-  {0,0x80,0,0,0,0x80,0,0,0,0x80,0,0,0,0x80,0,0},              /* ^0x8000 */
-  {0x7b,0x12,0x7b,0x12,0x7b,0x12,0x7b,0x12,0x7b,0x12,0x7b,0x12,0x7b,0x12,0x7b,0x12}, /* 4731 */
-  {0x14,0xb7,0x14,0xb7,0x14,0xb7,0x14,0xb7,0x14,0xb7,0x14,0xb7,0x14,0xb7,0x14,0xb7}, /* 46868 */
-  {0x71,0x36,0x71,0x36,0x71,0x36,0x71,0x36,0x71,0x36,0x71,0x36,0x71,0x36,0x71,0x36}  /* 13937 */
-};
-
 
 /* One pixel, exact: squares by multiplication, reciprocal division. */
 static void
@@ -70,62 +61,6 @@ ft_bitmap_mmi_bgra_gray_tail( FT_Byte*        dst,
       dst[i] = (FT_Byte)( a - ft_bitmap_retro_gray_divide( l, a ) );
     }
   }
-}
-
-typedef struct { FT_UInt32 w[4]; } ft_bgra_gray_mmi_v4;
-static void
-ft_bitmap_mmi_bgra_gray_quad(FT_Byte* dst,const FT_Byte* src,FT_UInt width)
-{
-  const FT_UInt32* rec=ft_bgra_gray_reciprocal;
-  while(width && ((FT_ULong)src&15UL))
-  {
-    ft_bitmap_mmi_bgra_gray_tail(dst,src,1);
-    dst++; src+=4; width--;
-  }
-  for(; width>=4; width-=4,src+=16,dst+=4)
-  {
-    ft_bgra_gray_mmi_v4 lv __attribute__((aligned(16)));
-    /* sq needs a 16B-aligned slot */
-    FT_ULong v,m,x,br,ga,rr,sb,sg,sr,t;
-    FT_UInt a0=src[3],a1=src[7],a2=src[11],a3=src[15];
-    FT_UInt32 l0,l1,l2,l3,r0=rec[a0],r1=rec[a1],r2=rec[a2],r3=rec[a3];
-    FT_UInt q0,q1,q2,q3;
-    __asm__ (
-      "lq %[v], 0(%[s])\n\t"
-      "lq %[m], 0(%[c])\n\t"
-      "pand %[br], %[v], %[m]\n\t"
-      "psrlw %[ga], %[v], 8\n\t"
-      "psrlw %[rr], %[br], 16\n\t"
-      "pand %[ga], %[ga], %[m]\n\t"
-      "lq %[x], 16(%[c])\n\t"
-      "pmulth %[sb], %[br], %[br]\n\t"
-      "pmulth %[sg], %[ga], %[ga]\n\t"
-      "pmulth %[sr], %[rr], %[rr]\n\t"
-      "pxor %[br], %[sb], %[x]\n\t"
-      "pxor %[ga], %[sg], %[x]\n\t"
-      "pxor %[rr], %[sr], %[x]\n\t"
-      "lq %[v], 32(%[c])\n\t"
-      "lq %[m], 48(%[c])\n\t"
-      "lq %[x], 64(%[c])\n\t"
-      "pmulth %[t], %[br], %[v]\n\t"
-      "pmaddh %[t], %[ga], %[m]\n\t"
-      "pmaddh %[t], %[rr], %[x]\n\t"
-      "psraw %[t], %[t], 16\n\t"
-      "paddw %[t], %[t], %[sg]\n\t"
-      "sq %[t], %[out]\n\t"
-      : [out]"=m"(lv), [v]"=&r"(v),[m]"=&r"(m),[x]"=&r"(x),[br]"=&r"(br),
-        [ga]"=&r"(ga),[rr]"=&r"(rr),[sb]"=&r"(sb),[sg]"=&r"(sg),
-        [sr]"=&r"(sr),[t]"=&r"(t)
-      : [s]"r"(src),[c]"r"(ft_bgra_gray_mmi_c),"m"(*(const ft_bgra_gray_mmi_v4*)src)
-      : "memory");
-    l0=lv.w[0]; l1=lv.w[1]; l2=lv.w[2]; l3=lv.w[3];
-    q0=(l0*r0)>>16; q1=(l1*r1)>>16; q2=(l2*r2)>>16; q3=(l3*r3)>>16;
-    dst[0]=(FT_Byte)(a0-q0+(q0*a0>l0));
-    dst[1]=(FT_Byte)(a1-q1+(q1*a1>l1));
-    dst[2]=(FT_Byte)(a2-q2+(q2*a2>l2));
-    dst[3]=(FT_Byte)(a3-q3+(q3*a3>l3));
-  }
-  if(width)ft_bitmap_mmi_bgra_gray_tail(dst,src,width);
 }
 
 /* m[a]=ceil(2^31/a), m[0]=0: floor(l/a)==hi32((2*l)*m[a]) for 0<=l<=65025 */
@@ -164,112 +99,150 @@ static const FT_UInt32 ft_bgra_gray_m31[256] __attribute__((aligned(64))) = {
   8659209U, 8624433U, 8589935U, 8555712U, 8521761U, 8488078U, 8454661U, 8421505U,
 };
 
+extern void  ft_mmi_bgra_gray_row( FT_Byte*  dst, const FT_Byte*  src,
+                                   FT_UInt  n, const FT_UInt32*  m31 );
+
+__asm__ (
+  ".set push\n"
+  ".set noreorder\n"
+  ".set noat\n"
+  "  .pushsection .rodata\n"
+  "    .p2align 6\n"
+  "ft_mmi_bgra_const:\n"
+  "    .rept 4\n"
+  "    .word 0x00ff00ff\n"
+  "    .endr\n"
+  "    .rept 4\n"
+  "    .word 0x80008000\n"
+  "    .endr\n"
+  "    .rept 4\n"
+  "    .half 4731, 13937\n"                   /* B, R */
+  "    .endr\n"
+  "    .rept 4\n"
+  "    .half -18668, 0\n"                     /* G (46868 - 65536), A ignored */
+  "    .endr\n"
+  "    .rept 4\n"
+  "    .word 1\n"
+  "    .endr\n"
+  "  .popsection\n"
+
+  "  .pushsection .text\n"
+  /* -------------------------------------------------------- BGRA -> GRAY */
+  /* void ft_mmi_bgra_gray_row( FT_Byte* dst, const FT_Byte* src, FT_UInt n,
+   *                         const FT_UInt32* m31 )              n >= 4
+   * Any alignment.  l = (4731 B^2 + 46868 G^2 + 13937 R^2) >> 16 with two
+   * multiplies fewer than master; l / A by PMULTUW; quads that are entirely
+   * transparent or opaque skip the division.  A remainder is handled by one
+   * overlapping last quad. */
+  "    .p2align 4\n"
+  "    .ent    ft_mmi_bgra_gray_row\n"
+  "ft_mmi_bgra_gray_row:\n"
+  "    lui     $2, %hi(ft_mmi_bgra_const)\n"
+  "    addiu   $2, $2, %lo(ft_mmi_bgra_const)\n"
+  "    lq      $8, 0($2)\n"
+  "    lq      $9, 16($2)\n"
+  "    lq      $10, 32($2)\n"
+  "    lq      $11, 48($2)\n"
+  "    lq      $15, 64($2)\n"
+  "    addiu   $25, $0, -1\n"
+  "    dsrl32  $25, $25, 0\n"                 /* four opaque alphas */
+  "    addiu   $6, $6, -4\n"
+  "    .p2align 4\n"
+  "1:\n"
+  "    ldr     $2, 0($5)\n"
+  "    ldl     $2, 7($5)\n"
+  "    ldr     $3, 8($5)\n"
+  "    ldl     $3, 15($5)\n"
+  "    pcpyld  $2, $3, $2\n"
+  "    psrlw   $14, $2, 24\n"                 /* A */
+  "    ppach   $3, $0, $14\n"
+  "    ppacb   $3, $0, $3\n"
+  "    beqz    $3, 4f\n"
+  "     pand   $12, $2, $8\n"                 /* B, R */
+  "    psrlw   $13, $2, 8\n"
+  "    pmulth  $0, $12, $12\n"
+  "    pand    $13, $13, $8\n"                /* G, A */
+  "    pmfhl.lh $12\n"                        /* B*B, R*R */
+  "    pmulth  $13, $13, $13\n"               /* G*G as words */
+  "    pxor    $12, $12, $9\n"
+  "    phmadh  $12, $12, $10\n"
+  "    pxor    $24, $13, $9\n"
+  "    pmulth  $24, $24, $11\n"
+  "    paddw   $12, $12, $24\n"
+  "    psraw   $12, $12, 16\n"
+  "    bne     $3, $25, 3f\n"
+  "     paddw  $12, $12, $13\n"               /* l */
+  /* opaque: 255 - l / 255 */
+  "    psrlw   $13, $12, 8\n"
+  "    paddw   $12, $12, $15\n"
+  "    paddw   $12, $12, $13\n"
+  "    psrlw   $12, $12, 8\n"
+  "    pnor    $12, $12, $0\n"
+  "    b       4f\n"
+  "     ppach  $3, $0, $12\n"
+  "3:\n"
+  /* floor( l / A ) = high word of (2 l) * ceil( 2^31 / A ) */
+  "    lbu     $1, 3($5)\n"
+  "    lbu     $2, 7($5)\n"
+  "    sll     $1, $1, 2\n"
+  "    addu    $1, $1, $7\n"
+  "    sll     $2, $2, 2\n"
+  "    lw      $24, 0($1)\n"
+  "    addu    $2, $2, $7\n"
+  "    lbu     $1, 11($5)\n"
+  "    paddw   $12, $12, $12\n"
+  "    lw      $2, 0($2)\n"
+  "    pextlw  $13, $0, $12\n"
+  "    sll     $1, $1, 2\n"
+  "    pcpyld  $24, $2, $24\n"
+  "    addu    $1, $1, $7\n"
+  "    pmultuw $0, $13, $24\n"
+  "    lbu     $2, 15($5)\n"
+  "    pextuw  $12, $0, $12\n"
+  "    lw      $3, 0($1)\n"
+  "    sll     $2, $2, 2\n"
+  "    addu    $2, $2, $7\n"
+  "    lw      $2, 0($2)\n"
+  "    pmfhi   $13\n"
+  "    pcpyld  $3, $2, $3\n"
+  "    pmultuw $0, $12, $3\n"
+  "    pmfhi   $12\n"
+  "    ppacw   $12, $12, $13\n"
+  "    psubw   $12, $14, $12\n"
+  "    ppach   $3, $0, $12\n"
+  "4:\n"
+  /* reached with bytes in $3 (transparent) or halfwords in $3 */
+  "    ppacb   $3, $0, $3\n"
+  "    addiu   $5, $5, 16\n"
+  "    swr     $3, 0($4)\n"
+  "    addiu   $6, $6, -4\n"
+  "    swl     $3, 3($4)\n"
+  "    bgez    $6, 1b\n"
+  "     addiu  $4, $4, 4\n"
+  "    addiu   $6, $6, 4\n"
+  "    blez    $6, 9f\n"
+  "     addiu  $1, $6, -4\n"                  /* step back so the last quad ends at n */
+  "    addu    $4, $4, $1\n"
+  "    sll     $1, $1, 2\n"
+  "    addu    $5, $5, $1\n"
+  "    b       1b\n"
+  "     por    $6, $0, $0\n"
+  "9:\n"
+  "    jr      $31\n"
+  "     nop\n"
+  "    .end    ft_mmi_bgra_gray_row\n"
+  "  .popsection\n"
+  ".set pop\n" );
+
 static void
-ft_bitmap_mmi_bgra_gray_row(FT_Byte* dst,const FT_Byte* src,FT_UInt width)
+ft_bitmap_mmi_bgra_gray_row( FT_Byte*        dst,
+                             const FT_Byte*  src,
+                             FT_UInt         width )
 {
-  while(width && ((FT_ULong)src&15UL))
-  {
-    ft_bitmap_mmi_bgra_gray_tail(dst,src,1);
-    dst++; src+=4; width--;
-  }
-  for(; width>=16; width-=16,src+=64,dst+=16)
-  {
-    FT_UInt32 lv[16] __attribute__((aligned(16)));
-    FT_ULong v,m,x,cb,cg,cr,br,ga,rr,sb,sg,sr,t;
-    FT_UInt32 *lp=lv;
-    __asm__ (
-      "lq %[m], 0(%[c])\n\t"
-      "lq %[x], 16(%[c])\n\t"
-      "lq %[cb], 32(%[c])\n\t"
-      "lq %[cg], 48(%[c])\n\t"
-      "lq %[cr], 64(%[c])\n\t"
-      "lq %[v], 0(%[s])\n\t"
-      "pand %[br], %[v], %[m]\n\t"
-      "psrlw %[ga], %[v], 8\n\t"
-      "psrlw %[rr], %[br], 16\n\t"
-      "pand %[ga], %[ga], %[m]\n\t"
-      "pmulth %[sb], %[br], %[br]\n\t"
-      "pmulth %[sg], %[ga], %[ga]\n\t"
-      "pmulth %[sr], %[rr], %[rr]\n\t"
-      "pxor %[br], %[sb], %[x]\n\t"
-      "pxor %[ga], %[sg], %[x]\n\t"
-      "pxor %[rr], %[sr], %[x]\n\t"
-      "pmulth %[t], %[br], %[cb]\n\t"
-      "pmaddh %[t], %[ga], %[cg]\n\t"
-      "pmaddh %[t], %[rr], %[cr]\n\t"
-      "psraw %[t], %[t], 16\n\t"
-      "paddw %[t], %[t], %[sg]\n\t"
-      "paddw %[t], %[t], %[t]\n\t"
-      "sq %[t], 0(%[o])\n\t"
-      "lq %[v], 16(%[s])\n\t"
-      "pand %[br], %[v], %[m]\n\t"
-      "psrlw %[ga], %[v], 8\n\t"
-      "psrlw %[rr], %[br], 16\n\t"
-      "pand %[ga], %[ga], %[m]\n\t"
-      "pmulth %[sb], %[br], %[br]\n\t"
-      "pmulth %[sg], %[ga], %[ga]\n\t"
-      "pmulth %[sr], %[rr], %[rr]\n\t"
-      "pxor %[br], %[sb], %[x]\n\t"
-      "pxor %[ga], %[sg], %[x]\n\t"
-      "pxor %[rr], %[sr], %[x]\n\t"
-      "pmulth %[t], %[br], %[cb]\n\t"
-      "pmaddh %[t], %[ga], %[cg]\n\t"
-      "pmaddh %[t], %[rr], %[cr]\n\t"
-      "psraw %[t], %[t], 16\n\t"
-      "paddw %[t], %[t], %[sg]\n\t"
-      "paddw %[t], %[t], %[t]\n\t"
-      "sq %[t], 16(%[o])\n\t"
-      "lq %[v], 32(%[s])\n\t"
-      "pand %[br], %[v], %[m]\n\t"
-      "psrlw %[ga], %[v], 8\n\t"
-      "psrlw %[rr], %[br], 16\n\t"
-      "pand %[ga], %[ga], %[m]\n\t"
-      "pmulth %[sb], %[br], %[br]\n\t"
-      "pmulth %[sg], %[ga], %[ga]\n\t"
-      "pmulth %[sr], %[rr], %[rr]\n\t"
-      "pxor %[br], %[sb], %[x]\n\t"
-      "pxor %[ga], %[sg], %[x]\n\t"
-      "pxor %[rr], %[sr], %[x]\n\t"
-      "pmulth %[t], %[br], %[cb]\n\t"
-      "pmaddh %[t], %[ga], %[cg]\n\t"
-      "pmaddh %[t], %[rr], %[cr]\n\t"
-      "psraw %[t], %[t], 16\n\t"
-      "paddw %[t], %[t], %[sg]\n\t"
-      "paddw %[t], %[t], %[t]\n\t"
-      "sq %[t], 32(%[o])\n\t"
-      "lq %[v], 48(%[s])\n\t"
-      "pand %[br], %[v], %[m]\n\t"
-      "psrlw %[ga], %[v], 8\n\t"
-      "psrlw %[rr], %[br], 16\n\t"
-      "pand %[ga], %[ga], %[m]\n\t"
-      "pmulth %[sb], %[br], %[br]\n\t"
-      "pmulth %[sg], %[ga], %[ga]\n\t"
-      "pmulth %[sr], %[rr], %[rr]\n\t"
-      "pxor %[br], %[sb], %[x]\n\t"
-      "pxor %[ga], %[sg], %[x]\n\t"
-      "pxor %[rr], %[sr], %[x]\n\t"
-      "pmulth %[t], %[br], %[cb]\n\t"
-      "pmaddh %[t], %[ga], %[cg]\n\t"
-      "pmaddh %[t], %[rr], %[cr]\n\t"
-      "psraw %[t], %[t], 16\n\t"
-      "paddw %[t], %[t], %[sg]\n\t"
-      "paddw %[t], %[t], %[t]\n\t"
-      "sq %[t], 48(%[o])\n\t"
-      : "=m"(*(struct{FT_UInt32 w[16];}*)lv),
-        [v]"=&r"(v),[m]"=&r"(m),[x]"=&r"(x),[cb]"=&r"(cb),[cg]"=&r"(cg),
-        [cr]"=&r"(cr),[br]"=&r"(br),[ga]"=&r"(ga),[rr]"=&r"(rr),
-        [sb]"=&r"(sb),[sg]"=&r"(sg),[sr]"=&r"(sr),[t]"=&r"(t)
-      : [s]"r"(src),[o]"r"(lp),[c]"r"(ft_bgra_gray_mmi_c),
-        "m"(*(const struct{FT_Byte b[64];}*)src)
-      : "memory");
-#define FT_BGRA_GRAY_MMI_TAIL(K) { FT_UInt a=src[4*(K)+3];       dst[K]=(FT_Byte)(a-(FT_UInt32)(((unsigned long long)lv[K]*ft_bgra_gray_m31[a])>>32)); }
-    FT_BGRA_GRAY_MMI_TAIL(0) FT_BGRA_GRAY_MMI_TAIL(1) FT_BGRA_GRAY_MMI_TAIL(2) FT_BGRA_GRAY_MMI_TAIL(3)
-    FT_BGRA_GRAY_MMI_TAIL(4) FT_BGRA_GRAY_MMI_TAIL(5) FT_BGRA_GRAY_MMI_TAIL(6) FT_BGRA_GRAY_MMI_TAIL(7)
-    FT_BGRA_GRAY_MMI_TAIL(8) FT_BGRA_GRAY_MMI_TAIL(9) FT_BGRA_GRAY_MMI_TAIL(10) FT_BGRA_GRAY_MMI_TAIL(11)
-    FT_BGRA_GRAY_MMI_TAIL(12) FT_BGRA_GRAY_MMI_TAIL(13) FT_BGRA_GRAY_MMI_TAIL(14) FT_BGRA_GRAY_MMI_TAIL(15)
-#undef FT_BGRA_GRAY_MMI_TAIL
-  }
-  if(width)ft_bitmap_mmi_bgra_gray_quad(dst,src,width);
+  if ( width >= 4 )
+    ft_mmi_bgra_gray_row( dst, src, width, ft_bgra_gray_m31 );
+  else
+    ft_bitmap_mmi_bgra_gray_tail( dst, src, width );
 }
 
 #endif /* FTBITMAP_BGRA_GRAY_MMI_H_ */

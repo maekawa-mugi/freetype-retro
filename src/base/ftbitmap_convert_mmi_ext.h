@@ -2,10 +2,8 @@
  *
  * ftbitmap_convert_mmi_ext.h
  *
- *   Table-free MMI packed-bitmap expansion for the PS2 R5900:
- *   GRAY2 by shift folding (64 pixels per quadword load) and MONO by an
- *   interleave tree.  Aligned bulk paths; everything else falls back to
- *   the existing MMI row routines.  Output is byte-identical.
+ *   Table-free MMI expansion of MONO, GRAY2 and GRAY4 rows to GRAY for
+ *   any alignment of source and destination (PS2 EE R5900).
  *
  * This file is part of the FreeType project, and may only be used,
  * modified, and distributed under the terms of the FreeType project
@@ -16,101 +14,189 @@
 #ifndef FTBITMAP_CONVERT_MMI_EXT_H_
 #define FTBITMAP_CONVERT_MMI_EXT_H_
 
-static const FT_Byte ft_mmi_gray2_mask[16] __attribute__((aligned(16))) = {
-  3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3
-};
+#if !defined( __mips__ ) || !defined( __GNUC__ )
+#error "FT_CONFIG_OPTION_MMI_BITMAP_CONVERT requires GCC-compatible R5900 MMI"
+#endif
 
-/* Fold the four terms into two stages: u=b|(b<<20), then
- * (u>>6)|(u<<4) gives shifts -6,14,4,24 before the final mask.
- * Two fewer MMI instructions per four source bytes than iteration 6.
- */
-static void
-ft_bitmap_mmi_convert_gray2_row_fold(const FT_Byte* src, FT_Byte* dst, FT_UInt width)
-{
-  FT_UInt blocks=width>>4, x=0;
-  if(blocks && !((FT_ULong)src&3UL) && !((FT_ULong)dst&15UL))
-  {
-    const FT_Byte* sp=src;
-    FT_Byte* dp=dst;
-    FT_ULong word,out,tmp,mask;
-    x=blocks<<4;
-    __asm__ volatile (
-      ".set push\n\t" ".set noreorder\n\t"
-      "lq %5, 0(%7)\n\t"
-      "1:\n\t"
-      "lwu %2, 0(%0)\n\t"
-      "pextlb %2, $zero, %2\n\t"
-      "pextlh %2, $zero, %2\n\t"
-      "psllw %4, %2, 20\n\t"
-      "por %2, %2, %4\n\t"
-      "psrlw %3, %2, 6\n\t"
-      "psllw %4, %2, 4\n\t"
-      "por %3, %3, %4\n\t"
-      "pand %3, %3, %5\n\t"
-      "sq %3, 0(%1)\n\t"
-      "addiu %0, %0, 4\n\t"
-      "addiu %6, %6, -1\n\t"
-      "bne %6, $zero, 1b\n\t"
-      "addiu %1, %1, 16\n\t"
-      ".set pop\n\t"
-      : "+r"(sp), "+r"(dp), "=&r"(word), "=&r"(out),
-        "=&r"(tmp), "=&r"(mask), "+r"(blocks)
-      : "r"(ft_mmi_gray2_mask) : "memory");
-  }
-  ft_bitmap_mmi_convert_gray2_row_legacy(src+x/4,dst+x,width-x);
-}
+extern void  ft_mmi_convert_1( const FT_Byte*  src, FT_Byte*  dst, FT_UInt  w );
+extern void  ft_mmi_convert_2( const FT_Byte*  src, FT_Byte*  dst, FT_UInt  w );
+extern void  ft_mmi_convert_4( const FT_Byte*  src, FT_Byte*  dst, FT_UInt  w );
 
-#define FT_MMI_X_GRAY2_FOLD_VEC(V,OFF) \
-  "psllw %8, " #V ", 20\n\t" \
-  "por " #V ", " #V ", %8\n\t" \
-  "psrlw %7, " #V ", 6\n\t" \
-  "psllw %8, " #V ", 4\n\t" \
-  "por %7, %7, %8\n\t" \
-  "pand %7, %7, %9\n\t" \
-  "sq %7, " #OFF "(%1)\n\t"
+__asm__ (
+  ".set push\n"
+  ".set noreorder\n"
+  ".set noat\n"
+  "  .pushsection .rodata\n"
+  "    .p2align 6\n"
+  "ft_mmi_mono_const:\n"
+  "    .byte 0x80,0x40,0x20,0x10,8,4,2,1,0x80,0x40,0x20,0x10,8,4,2,1\n"
+  "    .fill 16, 1, 1\n"
+  "ft_mmi_gray_const:\n"
+  "    .fill 16, 1, 0x0f\n"
+  "    .fill 16, 1, 0x03\n"
+  "  .popsection\n"
 
-/* One LQ, 64 output pixels, four independent word vectors.
- * The 16-pixel fold candidate handles aligned tails; legacy handles
- * all remaining nonaligned and short rows.
- */
-static void
-ft_bitmap_mmi_convert_gray2_row_fold64(const FT_Byte* src, FT_Byte* dst, FT_UInt width)
-{
-  FT_UInt blocks=width>>6, x=0;
-  if(blocks && !((FT_ULong)src&15UL) && !((FT_ULong)dst&15UL))
-  {
-    const FT_Byte* sp=src;
-    FT_Byte* dp=dst;
-    FT_ULong s,lo,hi,v0,v1,out,tmp,mask;
-    x=blocks<<6;
-    __asm__ volatile (
-      ".set push\n\t" ".set noreorder\n\t"
-      "lq %9, 0(%11)\n\t"
-      "1:\n\t"
-      "lq %2, 0(%0)\n\t"
-      "pextlb %3, $zero, %2\n\t"
-      "pextub %4, $zero, %2\n\t"
-      "pextlh %5, $zero, %3\n\t"
-      "pextuh %6, $zero, %3\n\t"
-      "pextlh %3, $zero, %4\n\t"
-      "pextuh %4, $zero, %4\n\t"
-      FT_MMI_X_GRAY2_FOLD_VEC(%5,0)
-      FT_MMI_X_GRAY2_FOLD_VEC(%6,16)
-      FT_MMI_X_GRAY2_FOLD_VEC(%3,32)
-      FT_MMI_X_GRAY2_FOLD_VEC(%4,48)
-      "addiu %0, %0, 16\n\t"
-      "addiu %10, %10, -1\n\t"
-      "bne %10, $zero, 1b\n\t"
-      "addiu %1, %1, 64\n\t"
-      ".set pop\n\t"
-      : "+r"(sp), "+r"(dp), "=&r"(s), "=&r"(lo), "=&r"(hi),
-        "=&r"(v0), "=&r"(v1), "=&r"(out), "=&r"(tmp),
-        "=&r"(mask), "+r"(blocks)
-      : "r"(ft_mmi_gray2_mask) : "memory");
-  }
-  ft_bitmap_mmi_convert_gray2_row_fold(src+x/4,dst+x,width-x);
-}
-#undef FT_MMI_X_GRAY2_FOLD_VEC
+  "  .pushsection .text\n"
+  /* ----------------------------------------- MONO / GRAY2 / GRAY4 -> GRAY */
+  /* EXPAND_<bits>: packed source in $2 -> 32 pixels in $8 (first), $9 */
+  ".macro FT_MMI_EXPAND_1\n"
+  "    pextlb  $2, $2, $2\n"
+  "    pextlh  $2, $2, $2\n"
+  "    pextlw  $8, $2, $2\n"
+  "    pextuw  $9, $2, $2\n"
+  "    pand    $8, $8, $10\n"
+  "    pand    $9, $9, $10\n"
+  "    pceqb   $8, $8, $10\n"
+  "    pceqb   $9, $9, $10\n"
+  "    pand    $8, $8, $11\n"
+  "    pand    $9, $9, $11\n"
+  ".endm\n"
+  ".macro FT_MMI_NIBBLES\n"
+  "    psrlh   $3, $2, 4\n"
+  "    pand    $2, $2, $10\n"
+  "    pand    $3, $3, $10\n"
+  ".endm\n"
+  ".macro FT_MMI_EXPAND_2\n"
+  "    FT_MMI_NIBBLES\n"
+  "    pextlb  $2, $2, $3\n"
+  "    psrlh   $3, $2, 2\n"
+  "    pand    $2, $2, $11\n"
+  "    pand    $3, $3, $11\n"
+  "    pextlb  $8, $2, $3\n"
+  "    pextub  $9, $2, $3\n"
+  ".endm\n"
+  ".macro FT_MMI_EXPAND_4\n"
+  "    FT_MMI_NIBBLES\n"
+  "    pextlb  $8, $2, $3\n"
+  "    pextub  $9, $2, $3\n"
+  ".endm\n"
+  ".macro FT_MMI_LOAD_1\n"
+  "    lwr     $2, 0($4)\n"
+  "    lwl     $2, 3($4)\n"
+  ".endm\n"
+  ".macro FT_MMI_LOAD_2\n"
+  "    ldr     $2, 0($4)\n"
+  "    ldl     $2, 7($4)\n"
+  ".endm\n"
+  ".macro FT_MMI_LOAD_4\n"
+  "    ldr     $2, 0($4)\n"
+  "    ldl     $2, 7($4)\n"
+  "    ldr     $3, 8($4)\n"
+  "    ldl     $3, 15($4)\n"
+  "    pcpyld  $2, $3, $2\n"
+  ".endm\n"
+
+  /* void ft_mmi_convert_<bits>( const FT_Byte* src, FT_Byte* dst, FT_UInt w )
+   * Any alignment of src and dst. */
+  ".macro FT_MMI_CONVERT bits, const, round, shift\n"
+  "    .p2align 4\n"
+  "    .ent    ft_mmi_convert_\\bits\n"
+  "ft_mmi_convert_\\bits:\n"
+  "    lui     $2, %hi(\\const)\n"
+  "    addiu   $2, $2, %lo(\\const)\n"
+  "    lq      $10, 0($2)\n"
+  "    andi    $1, $5, 15\n"
+  "    lq      $11, 16($2)\n"
+  "    addiu   $6, $6, -32\n"
+  "    bltz    $6, 3f\n"
+  "     nop\n"
+  "    bnez    $1, 2f\n"
+  "     nop\n"
+  "    .p2align 4\n"
+  "1:\n"                                      /* aligned destination */
+  "    FT_MMI_LOAD_\\bits\n"
+  "    addiu   $4, $4, 4 * \\bits\n"
+  "    addiu   $6, $6, -32\n"
+  "    FT_MMI_EXPAND_\\bits\n"
+  "    addiu   $5, $5, 32\n"
+  "    sq      $8, -32($5)\n"
+  "    bgez    $6, 1b\n"
+  "     sq     $9, -16($5)\n"
+  "    b       3f\n"
+  "     nop\n"
+  "    .p2align 4\n"
+  "2:\n"                                      /* unaligned destination */
+  "    FT_MMI_LOAD_\\bits\n"
+  "    addiu   $4, $4, 4 * \\bits\n"
+  "    addiu   $6, $6, -32\n"
+  "    FT_MMI_EXPAND_\\bits\n"
+  "    sdr     $8, 0($5)\n"
+  "    pcpyud  $2, $8, $0\n"
+  "    sdl     $8, 7($5)\n"
+  "    pcpyud  $3, $9, $0\n"
+  "    sdr     $2, 8($5)\n"
+  "    sdl     $2, 15($5)\n"
+  "    sdr     $9, 16($5)\n"
+  "    sdl     $9, 23($5)\n"
+  "    sdr     $3, 24($5)\n"
+  "    sdl     $3, 31($5)\n"
+  "    bgez    $6, 2b\n"
+  "     addiu  $5, $5, 32\n"
+  "3:\n"
+  "    addiu   $6, $6, 32\n"                  /* 0..31 pixels left */
+  "    blez    $6, 9f\n"
+  "     addiu  $1, $6, \\round\n"
+  "    srl     $1, $1, \\shift\n"             /* source bytes left, >= 1 */
+  "    addu    $1, $1, $4\n"
+  "    addiu   $1, $1, -1\n"
+  "    srl     $1, $1, 4\n"
+  "    sll     $1, $1, 4\n"
+  "    srl     $2, $4, 4\n"
+  "    sll     $2, $2, 4\n"
+  "    mtsab   $4, 0\n"
+  "    lq      $3, 0($1)\n"
+  "    lq      $2, 0($2)\n"
+  "    qfsrv   $2, $3, $2\n"                  /* only quads holding wanted bytes */
+  "    FT_MMI_EXPAND_\\bits\n"
+  "    andi    $1, $6, 16\n"
+  "    beqz    $1, 4f\n"
+  "     andi   $1, $6, 8\n"
+  "    pcpyud  $2, $8, $0\n"
+  "    sdr     $8, 0($5)\n"
+  "    sdl     $8, 7($5)\n"
+  "    por     $8, $9, $0\n"
+  "    sdr     $2, 8($5)\n"
+  "    sdl     $2, 15($5)\n"
+  "    addiu   $5, $5, 16\n"
+  "4:\n"
+  "    beqz    $1, 5f\n"
+  "     andi   $1, $6, 4\n"
+  "    sdr     $8, 0($5)\n"
+  "    sdl     $8, 7($5)\n"
+  "    pcpyud  $8, $8, $0\n"
+  "    addiu   $5, $5, 8\n"
+  "5:\n"
+  "    beqz    $1, 6f\n"
+  "     andi   $1, $6, 2\n"
+  "    swr     $8, 0($5)\n"
+  "    swl     $8, 3($5)\n"
+  "    dsrl32  $8, $8, 0\n"
+  "    addiu   $5, $5, 4\n"
+  "6:\n"
+  "    beqz    $1, 7f\n"
+  "     andi   $1, $6, 1\n"
+  "    sb      $8, 0($5)\n"
+  "    dsrl    $8, $8, 8\n"
+  "    sb      $8, 1($5)\n"
+  "    dsrl    $8, $8, 8\n"
+  "    addiu   $5, $5, 2\n"
+  "7:\n"
+  "    bnez    $1, 8f\n"
+  "     nop\n"
+  "9:\n"
+  "    jr      $31\n"
+  "     nop\n"
+  "8:\n"
+  "    jr      $31\n"
+  "     sb     $8, 0($5)\n"
+  "    .end    ft_mmi_convert_\\bits\n"
+  ".endm\n"
+
+  "    FT_MMI_CONVERT 1, ft_mmi_mono_const, 7, 3\n"
+  "    FT_MMI_CONVERT 2, ft_mmi_gray_const, 3, 2\n"
+  "    FT_MMI_CONVERT 4, ft_mmi_gray_const, 1, 1\n"
+  "  .popsection\n"
+  ".set pop\n" );
 
 static const FT_Byte ft_mmi_bitmask16[16] __attribute__(( aligned( 16 ) )) = {
   0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01,
@@ -126,6 +212,9 @@ static const FT_Byte ft_mmi_one16[16] __attribute__(( aligned( 16 ) )) = {
   "pand    %10, %10, %9\n\t"                      \
   "sq      %10, " #OFF "(%1)\n\t"
 
+/* 16-byte aligned rows of 128 pixels and more: 128 pixels per load.  The
+ * general kernel lost to this on hardware for that shape only.
+ */
 static void
 ft_bitmap_mmi_convert_mono_row_tree( const FT_Byte*  src,
                     FT_Byte*        dst,
@@ -188,7 +277,7 @@ ft_bitmap_mmi_convert_mono_row_tree( const FT_Byte*  src,
   }
 
   if ( x < width )
-    ft_bitmap_mmi_convert_mono_row( src + ( x >> 3 ), dst + x, width - x );
+    ft_mmi_convert_1( src + ( x >> 3 ), dst + x, width - x );
 }
 #undef FT_MMI_X_MONO_VEC
 

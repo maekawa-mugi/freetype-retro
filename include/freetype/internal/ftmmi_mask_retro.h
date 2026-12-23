@@ -2,7 +2,7 @@
  *
  * ftmmi_mask_retro.h
  *
- *   Shared masked-quadword helpers for the PS2 R5900 MMI kernels.
+ *   Shared pieces of the PS2 R5900 MMI row kernels (internal only).
  *
  * This file is part of the FreeType project, and may only be used,
  * modified, and distributed under the terms of the FreeType project
@@ -13,85 +13,67 @@
 #ifndef FTMMI_MASK_RETRO_H_
 #define FTMMI_MASK_RETRO_H_
 
-#if !defined( _MIPS_ARCH_R5900 ) || !defined( __GNUC__ )
+#if !defined( __mips__ ) || !defined( __GNUC__ )
 #error "ftmmi_mask_retro.h requires GCC for the R5900"
 #endif
 
-/* The kernels that use these tables read and write whole 16-byte aligned
- * quadwords that merely overlap the destination range.  Bytes outside the
- * range are written back with their original values, so memory outside the
- * range is never changed -- but it is touched, and the quadword must lie
- * inside mapped memory (always true for an allocation that straddles it).
+/* The row kernels are top-level assembler functions, local to the file
+ * that includes them.  Arguments are in $4..$7, results of 64-bit
+ * arguments in one register (n32 ABI, 32-bit pointers); only caller-saved
+ * registers, HI/LO and SA are clobbered.
+ *
+ *  - LQ/SQ only touch aligned quadwords that hold at least one byte of the
+ *    row.  Bytes of such a quadword outside the row are written back
+ *    unchanged.
+ *  - A wide (MMI) operation and a load/store can issue in the same cycle,
+ *    a wide operation and an ALU operation cannot without a stall, so
+ *    loads and stores are interleaved with the wide operations.
+ *  - No loop has six or fewer instructions unless its delay slot is a NOP
+ *    (R5900 short-loop bug).
+ *  - The three instructions before an MTSAB must not read SA (EE Core
+ *    Instruction Set Manual, MTSAB).  Nothing is required after it.
  */
+__asm__ (
+  ".set push\n"
+  ".set noreorder\n"
+  ".set noat\n"
+  "  .pushsection .rodata\n"
+  /* entry k: bytes 0..k-1 are 00, bytes k..15 are ff (k = 0..16) */
+  "ft_mmi_head_mask:\n"
+  "    .set ft_mmi_k, 0\n"
+  "    .rept 17\n"
+  "      .set ft_mmi_j, 0\n"
+  "      .rept 16\n"
+  "        .if ft_mmi_j < ft_mmi_k\n"
+  "          .byte 0\n"
+  "        .else\n"
+  "          .byte 0xff\n"
+  "        .endif\n"
+  "        .set ft_mmi_j, ft_mmi_j + 1\n"
+  "      .endr\n"
+  "      .set ft_mmi_k, ft_mmi_k + 1\n"
+  "    .endr\n"
+  "  .popsection\n"
 
-/* head_mask[o]: lanes o..15 = 0xFF.  tail_mask[e]: lanes 0..e = 0xFF. */
-static const FT_Byte ft_mmi_head_mask[16][16] __attribute__(( aligned( 16 ) )) = {
-  {255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255},
-  {0,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255},
-  {0,0,255,255,255,255,255,255,255,255,255,255,255,255,255,255},
-  {0,0,0,255,255,255,255,255,255,255,255,255,255,255,255,255},
-  {0,0,0,0,255,255,255,255,255,255,255,255,255,255,255,255},
-  {0,0,0,0,0,255,255,255,255,255,255,255,255,255,255,255},
-  {0,0,0,0,0,0,255,255,255,255,255,255,255,255,255,255},
-  {0,0,0,0,0,0,0,255,255,255,255,255,255,255,255,255},
-  {0,0,0,0,0,0,0,0,255,255,255,255,255,255,255,255},
-  {0,0,0,0,0,0,0,0,0,255,255,255,255,255,255,255},
-  {0,0,0,0,0,0,0,0,0,0,255,255,255,255,255,255},
-  {0,0,0,0,0,0,0,0,0,0,0,255,255,255,255,255},
-  {0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255},
-  {0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255},
-  {0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255},
-  {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255}
-};
-static const FT_Byte ft_mmi_tail_mask[16][16] __attribute__(( aligned( 16 ) )) = {
-  {255,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
-  {255,255,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
-  {255,255,255,0,0,0,0,0,0,0,0,0,0,0,0,0},
-  {255,255,255,255,0,0,0,0,0,0,0,0,0,0,0,0},
-  {255,255,255,255,255,0,0,0,0,0,0,0,0,0,0,0},
-  {255,255,255,255,255,255,0,0,0,0,0,0,0,0,0,0},
-  {255,255,255,255,255,255,255,0,0,0,0,0,0,0,0,0},
-  {255,255,255,255,255,255,255,255,0,0,0,0,0,0,0,0},
-  {255,255,255,255,255,255,255,255,255,0,0,0,0,0,0,0},
-  {255,255,255,255,255,255,255,255,255,255,0,0,0,0,0,0},
-  {255,255,255,255,255,255,255,255,255,255,255,0,0,0,0,0},
-  {255,255,255,255,255,255,255,255,255,255,255,255,0,0,0,0},
-  {255,255,255,255,255,255,255,255,255,255,255,255,255,0,0,0},
-  {255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,0},
-  {255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0},
-  {255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255}
-};
-
-static const FT_Byte  ft_mmi_ones16[16]
-  __attribute__(( aligned( 16 ) )) = {
-  255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
-};
-static const FT_Byte  ft_mmi_zero16[16]
-  __attribute__(( aligned( 16 ) )) = {
-  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-};
-
-/* q (16-byte aligned) += pat & m1 & m2, bytewise modulo 256. */
-static inline void
-ft_mmi_rmw_masked( FT_Byte*        q,
-                   const FT_Byte*  pat,
-                   const FT_Byte*  m1,
-                   const FT_Byte*  m2 )
-{
-  FT_ULong  v, p, m;
-
-
-  __asm__ volatile ( "lq     %0, 0(%3)\n\t"
-                     "lq     %1, 0(%4)\n\t"
-                     "lq     %2, 0(%5)\n\t"
-                     "pand   %1, %1, %2\n\t"
-                     "lq     %2, 0(%6)\n\t"
-                     "pand   %1, %1, %2\n\t"
-                     "paddb  %0, %0, %1\n\t"
-                     "sq     %0, 0(%3)\n\t"
-                     : "=&r" ( v ), "=&r" ( p ), "=&r" ( m )
-                     : "r" ( q ), "r" ( pat ), "r" ( m1 ), "r" ( m2 )
-                     : "memory" );
-}
+  /* D, L, H, T for a row at $4 of $5 bytes: $4 = first quad, $8 = last quad,
+   * $24 = head mask, $25 = tail mask.  Clobbers $1, $9. */
+  ".macro FT_MMI_ROW_SETUP\n"
+  "    addu    $8, $4, $5\n"
+  "    addiu   $8, $8, -1\n"
+  "    lui     $9, %hi(ft_mmi_head_mask)\n"
+  "    andi    $1, $4, 15\n"
+  "    addiu   $9, $9, %lo(ft_mmi_head_mask)\n"
+  "    subu    $4, $4, $1\n"
+  "    sll     $1, $1, 4\n"
+  "    addu    $1, $1, $9\n"
+  "    lq      $24, 0($1)\n"
+  "    andi    $1, $8, 15\n"
+  "    subu    $8, $8, $1\n"
+  "    sll     $1, $1, 4\n"
+  "    addu    $1, $1, $9\n"
+  "    lq      $25, 16($1)\n"
+  "    pnor    $25, $25, $0\n"
+  ".endm\n"
+  ".set pop\n" );
 
 #endif /* FTMMI_MASK_RETRO_H_ */

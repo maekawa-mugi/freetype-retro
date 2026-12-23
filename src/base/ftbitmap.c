@@ -25,22 +25,22 @@
 #if defined( FT_CONFIG_OPTION_MMI_BITMAP_EMBOLDEN ) && \
     !defined( FT_CONFIG_OPTION_NO_ASSEMBLER )
 #define FT_BITMAP_MMI_ENABLED
-#include "ftbitmap_mmi.h"
-
 #ifdef FT_CONFIG_OPTION_MMI_BITMAP_EMBOLDEN_MQ
 #define FT_BITMAP_MMI_MQ_ENABLED
 #include "ftbitmap_mmi_ext.h"
+#else
+#include "ftbitmap_mmi.h"
 #endif
 #endif
 
 #if defined( FT_CONFIG_OPTION_MMI_BITMAP_CONVERT ) && \
     !defined( FT_CONFIG_OPTION_NO_ASSEMBLER )
 #define FT_BITMAP_MMI_CONVERT_ENABLED
-#include "ftbitmap_convert_mmi.h"
-
 #ifdef FT_CONFIG_OPTION_MMI_BITMAP_CONVERT_EXT
 #define FT_BITMAP_MMI_CONVERT_EXT_ENABLED
 #include "ftbitmap_convert_mmi_ext.h"
+#else
+#include "ftbitmap_convert_mmi.h"
 #endif
 #endif
 
@@ -443,7 +443,7 @@
 #ifdef FT_BITMAP_MMI_MQ_ENABLED
       if ( bitmap->pixel_mode == FT_PIXEL_MODE_MONO &&
            xstr >= 1 && xstr <= 4 )
-        ft_bitmap_mmi_mono_embolden_mq( p, pitch, xstr );
+        ft_bitmap_mmi_mono_embolden_row( p, pitch, xstr );
       else
 #endif
 #ifdef FT_CONFIG_OPTION_RETRO_MONO_EMBOLDEN_LUT
@@ -459,7 +459,7 @@
            bitmap->num_grays == 256                &&
            xstr >= 1 && xstr <= 4 )
 #ifdef FT_BITMAP_MMI_MQ_ENABLED
-        ft_bitmap_mmi_gray8_embolden_auto( p, pitch, xstr );
+        ft_bitmap_mmi_gray_embolden_row( p, pitch, xstr );
 #else
         ft_bitmap_mmi_gray8_embolden_small( p, pitch, xstr );
 #endif
@@ -520,7 +520,7 @@
 
         q = p - bitmap->pitch * x;
 #if defined( FT_BITMAP_MMI_MQ_ENABLED )
-        ft_bitmap_mmi_or_row_unroll( q, p, pitch );
+        ft_bitmap_mmi_or_row_any( q, p, pitch );
 #elif defined( FT_BITMAP_MMI_ENABLED )
         ft_bitmap_mmi_or_row( q, p, pitch );
 #else
@@ -760,7 +760,7 @@
 
 #ifdef FT_BITMAP_MMI_CONVERT_ENABLED
 #ifdef FT_BITMAP_MMI_CONVERT_EXT_ENABLED
-          ft_bitmap_mmi_convert_gray2_row_fold64( ss, tt, source->width );
+          ft_mmi_convert_2( ss, tt, source->width );
 #else
           ft_bitmap_mmi_convert_gray2_row( ss, tt, source->width );
 #endif
@@ -818,7 +818,11 @@
           FT_Byte*  tt = t;
 
 #if defined( FT_BITMAP_MMI_CONVERT_ENABLED )
+#ifdef FT_BITMAP_MMI_CONVERT_EXT_ENABLED
+          ft_mmi_convert_4( ss, tt, source->width );
+#else
           ft_bitmap_mmi_convert_gray4_row( ss, tt, source->width );
+#endif
 #else
           FT_UInt  j;
 
@@ -1135,7 +1139,7 @@
         p + source->pitch * (int)source->rows;
 
 #ifdef FT_BITMAP_MMI_BLEND_ENABLED
-      FT_MMI_Blend_Table  mmi_table __attribute__(( aligned( 16 ) ));
+      FT_MMI_Blend_Color  mmi_color;
       FT_Bool             use_mmi;
 #endif
 #ifdef FT_CONFIG_OPTION_RETRO_BLEND_LUT
@@ -1145,11 +1149,12 @@
 
 
 #ifdef FT_BITMAP_MMI_BLEND_ENABLED
-      /* The 256-entry table pays for itself from about 512 pixels on. */
+      /* No table, so masks of any size qualify; */
+      /* BGRA rows are normally 4-byte aligned.  */
       use_mmi = color.alpha != 0 &&
-                (FT_ULong)source->width * source->rows >= 512UL;
+                !( ( (FT_ULong)q | (FT_ULong)target->pitch ) & 3 );
       if ( use_mmi )
-        ft_bitmap_mmi_blend_prepare( &mmi_table, color );
+        ft_bitmap_mmi_blend_prepare( &mmi_color, color );
 #endif
 
 #ifdef FT_CONFIG_OPTION_RETRO_BLEND_LUT
@@ -1169,7 +1174,7 @@
 #ifdef FT_BITMAP_RETRO_BLEND_ENABLED
 #ifdef FT_BITMAP_MMI_BLEND_ENABLED
         if ( use_mmi )
-          ft_bitmap_mmi_blend_row( s, r, source->width, &mmi_table );
+          ft_bitmap_mmi_blend_row( s, r, source->width, &mmi_color );
         else
 #endif
 #ifdef FT_CONFIG_OPTION_RETRO_BLEND_LUT
